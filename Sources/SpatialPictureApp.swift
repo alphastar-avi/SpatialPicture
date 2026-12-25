@@ -1167,8 +1167,32 @@ struct SpatialPictureApp: App {
         }
         do {
             let loaded = try SpatialPipeline.generate(from: url, device: device) { _ in }
-            let targetScene = testClone ? try loaded.scene.clone() : loaded.scene
-            let targetQueue = testClone ? (device.makeCommandQueue() ?? queue) : queue
+            let targetScene: SpatialGaussianScene
+            let targetQueue: MTLCommandQueue
+            if testClone {
+                // First render original on queue A to prove clone truly uses an independent object/queue.
+                guard let preCmd = queue.makeCommandBuffer() else {
+                    throw NSError(domain: "Smoke", code: 1)
+                }
+                _ = try loaded.scene.encodeFrame(
+                    with: preCmd, width: 320, height: 240, fit: true,
+                    offsetX: 0, offsetY: 0, offsetZ: 0, zoom: 1.06,
+                    mode: mode, pointSize: 2.5, pointDensity: 0.5, pointMinOpacity: 0.15, pointColorMode: colorMode
+                )
+                preCmd.commit()
+                preCmd.waitUntilCompleted()
+                targetScene = try loaded.scene.clone()
+                guard let secondQueue = device.makeCommandQueue() else {
+                    throw NSError(domain: "Smoke", code: 1)
+                }
+                targetQueue = secondQueue
+                guard targetScene !== loaded.scene else {
+                    throw NSError(domain: "Smoke", code: 2, userInfo: [NSLocalizedDescriptionKey: "clone() returned self!"])
+                }
+            } else {
+                targetScene = loaded.scene
+                targetQueue = queue
+            }
             guard let cmd = targetQueue.makeCommandBuffer() else {
                 throw NSError(domain: "Smoke", code: 1)
             }

@@ -368,8 +368,12 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
     return self;
 }
 
+- (instancetype)initEmpty {
+    return [super init];
+}
+
 - (nullable instancetype)cloneWithError:(NSError **)error {
-    SpatialGaussianScene *copy = [super init];
+    SpatialGaussianScene *copy = [[SpatialGaussianScene alloc] initEmpty];
     if (!copy) return nil;
     return [self populateClone:copy error:error];
 }
