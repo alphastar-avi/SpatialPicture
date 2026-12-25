@@ -44,11 +44,12 @@ Headless smoke test:
 
 ## Controls
 
+- `P` or Splats/Points toggle: switch between full Gaussian splats and point cloud
+- Settings button: point size, density, opacity cutoff, True Color / Depth palette, depth strength, drift speed, fit/fill
 - Drag: move camera X/Y
 - Scroll / Pinch: zoom in/out
 - `W`/`A`/`S`/`D` or Arrow keys: move camera (`Q`/`E` for vertical)
 - `Space`: toggle auto-drift
-- Depth slider: parallax strength (`0.0x` to `2.5x`)
 - `R`: reset camera
 - `Cmd+O` or drag-and-drop: open another photo
 

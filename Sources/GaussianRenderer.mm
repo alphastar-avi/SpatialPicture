@@ -50,6 +50,111 @@
 - (BOOL)encodeSplatting:(id)b withSorter:(id)s renderPassDescriptor:(id)p renderDescriptor:(id)r error:(NSError **)e;
 @end
 
+struct PointCloudUniforms {
+    matrix_float4x4 viewProj;
+    float pointSize;
+    float minOpacity;
+    float nearDepth;
+    float farDepth;
+    uint32_t stride;
+    uint32_t totalCount;
+    uint32_t colorMode;
+    uint32_t pad;
+};
+
+static NSString *const kPointCloudShaderSource = @""
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"struct PointCloudUniforms {\n"
+"    float4x4 viewProj;\n"
+"    float pointSize;\n"
+"    float minOpacity;\n"
+"    float nearDepth;\n"
+"    float farDepth;\n"
+"    uint stride;\n"
+"    uint totalCount;\n"
+"    uint colorMode;\n"
+"    uint pad;\n"
+"};\n"
+"\n"
+"struct VSOut {\n"
+"    float4 position [[position]];\n"
+"    float3 color;\n"
+"    float alpha;\n"
+"    float size [[point_size]];\n"
+"};\n"
+"\n"
+"static uint hash32(uint x) {\n"
+"    x ^= x >> 16;\n"
+"    x *= 0x7feb352du;\n"
+"    x ^= x >> 15;\n"
+"    x *= 0x846ca68bu;\n"
+"    x ^= x >> 16;\n"
+"    return x;\n"
+"}\n"
+"\n"
+"static float3 depthPalette(float t) {\n"
+"    t = clamp(t, 0.0f, 1.0f);\n"
+"    const float3 c0 = float3(0.98f, 0.90f, 0.25f);\n"
+"    const float3 c1 = float3(0.95f, 0.36f, 0.20f);\n"
+"    const float3 c2 = float3(0.38f, 0.22f, 0.85f);\n"
+"    const float3 c3 = float3(0.05f, 0.14f, 0.38f);\n"
+"    if (t < 0.33f) return mix(c0, c1, t / 0.33f);\n"
+"    if (t < 0.66f) return mix(c1, c2, (t - 0.33f) / 0.33f);\n"
+"    return mix(c2, c3, (t - 0.66f) / 0.34f);\n"
+"}\n"
+"\n"
+"vertex VSOut point_vertex(\n"
+"    uint vid [[vertex_id]],\n"
+"    const device half *positions [[buffer(0)]],\n"
+"    const device half *colors [[buffer(1)]],\n"
+"    const device half *alphas [[buffer(2)]],\n"
+"    constant PointCloudUniforms &u [[buffer(3)]])\n"
+"{\n"
+"    VSOut out;\n"
+"    uint idx = vid * u.stride + (u.stride > 1 ? (hash32(vid) % u.stride) : 0u);\n"
+"    if (idx >= u.totalCount) {\n"
+"        out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);\n"
+"        out.color = float3(0.0f);\n"
+"        out.alpha = 0.0f;\n"
+"        out.size = 0.0f;\n"
+"        return out;\n"
+"    }\n"
+"    float alpha = float(alphas[idx]);\n"
+"    float3 p = float3(float(positions[idx * 3 + 0]),\n"
+"                      float(positions[idx * 3 + 1]),\n"
+"                      float(positions[idx * 3 + 2]));\n"
+"    if (alpha < u.minOpacity || p.z <= 0.01f) {\n"
+"        out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);\n"
+"        out.color = float3(0.0f);\n"
+"        out.alpha = 0.0f;\n"
+"        out.size = 0.0f;\n"
+"        return out;\n"
+"    }\n"
+"    out.position = u.viewProj * float4(p, 1.0f);\n"
+"    if (u.colorMode == 1) {\n"
+"        float norm = (p.z - u.nearDepth) / max(u.farDepth - u.nearDepth, 0.02f);\n"
+"        out.color = depthPalette(norm);\n"
+"    } else {\n"
+"        // Decode 3DGS degree-0 Spherical Harmonics (C0 = 1 / (2*sqrt(pi))).\n"
+"        const float shC0 = 0.28209479177387814f;\n"
+"        float3 sh = float3(float(colors[idx * 3 + 0]),\n"
+"                           float(colors[idx * 3 + 1]),\n"
+"                           float(colors[idx * 3 + 2]));\n"
+"        out.color = clamp(0.5f + shC0 * sh, 0.0f, 1.0f);\n"
+"    }\n"
+"    out.alpha = clamp(alpha, 0.0f, 1.0f);\n"
+"    out.size = max(u.pointSize, 1.0f);\n"
+"    return out;\n"
+"}\n"
+"\n"
+"fragment float4 point_fragment(VSOut in [[stage_in]], float2 coord [[point_coord]]) {\n"
+"    float2 d = coord - float2(0.5f);\n"
+"    if (dot(d, d) > 0.25f) discard_fragment();\n"
+"    return float4(in.color, in.alpha);\n"
+"}\n";
+
 static NSString *const kErrorDomain = @"SpatialPicture.Renderer";
 
 static BOOL setErr(NSError **error, NSInteger code, NSString *msg, NSError *underlying = nil) {
@@ -115,7 +220,6 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
     }
     CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
 
-    // Reject non-finite half values before feeding covariance/sorting kernels.
     const __fp16 *halfs = reinterpret_cast<const __fp16 *>(dst);
     const NSUInteger halfCount = totalBytes / sizeof(__fp16);
     for (NSUInteger i = 0; i < halfCount; ++i) {
@@ -135,6 +239,8 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
     GSSorter *_sorter;
     GSRenderDescriptor *_renderDescriptor;
     GSSorterDescriptor *_sortDescriptor;
+    id<MTLRenderPipelineState> _pointPipeline;
+    id<MTLDepthStencilState> _pointDepthState;
     NSArray<id<MTLBuffer>> *_buffers;
     id<MTLCommandQueue> _frameQueue;
     id<MTLTexture> _color[2];
@@ -144,7 +250,7 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
     NSUInteger _renderWidth, _renderHeight, _frameIndex;
     NSUInteger _gaussianCount;
     CGSize _sourceSize;
-    float _focusDepth, _travelDepth;
+    float _focusDepth, _travelDepth, _nearDepth, _farDepth;
     CGColorSpaceRef _linear;
 }
 
@@ -222,7 +328,6 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
         [_asset setRots:rotBuf withFormat:MTLAttributeFormatHalf4 stride:8 offset:0];
         [_asset setFeatures:colorBuf withFormat:MTLAttributeFormatHalf3 stride:6 offset:0];
 
-        // Estimate robust foreground focus depth so distant sky doesn't inflate parallax.
         const __fp16 *pos = static_cast<const __fp16 *>(posBuf.contents);
         const NSUInteger grid = static_cast<NSUInteger>(std::sqrt(count / 2));
         if (grid < 8) {
@@ -255,8 +360,17 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
         }
         auto fg = depths.begin() + depths.size() / 5;
         std::nth_element(depths.begin(), fg, depths.end());
-        _focusDepth = std::min(centerDepth, *fg * 1.5f);
-        _travelDepth = std::min(_focusDepth, *fg);
+        const float fgDepth = *fg;
+        auto nearIt = depths.begin() + depths.size() / 20;
+        std::nth_element(depths.begin(), nearIt, depths.end());
+        const float nearDepth = *nearIt;
+        auto farIt = depths.begin() + (depths.size() * 19) / 20;
+        std::nth_element(depths.begin(), farIt, depths.end());
+        const float farDepth = *farIt;
+        _focusDepth = std::min(centerDepth, fgDepth * 1.5f);
+        _travelDepth = std::min(_focusDepth, fgDepth);
+        _nearDepth = nearDepth;
+        _farDepth = std::max(farDepth, _nearDepth + 0.02f);
 
         id<MTLCommandQueue> prepQueue = [device newCommandQueue];
         id<MTLCommandBuffer> prep = [prepQueue commandBuffer];
@@ -285,6 +399,29 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
         }
         _sortDescriptor.cullingMode = 0;
         _renderDescriptor.degree = 0;
+
+        // Build lightweight Metal pipeline for point-cloud mode.
+        id<MTLLibrary> lib = [device newLibraryWithSource:kPointCloudShaderSource options:nil error:&detail];
+        id<MTLFunction> vfn = [lib newFunctionWithName:@"point_vertex"];
+        id<MTLFunction> ffn = [lib newFunctionWithName:@"point_fragment"];
+        if (!lib || !vfn || !ffn) {
+            setErr(error, 9, @"Failed to compile point cloud shaders.", detail);
+            return nil;
+        }
+        MTLRenderPipelineDescriptor *pdesc = [MTLRenderPipelineDescriptor new];
+        pdesc.vertexFunction = vfn;
+        pdesc.fragmentFunction = ffn;
+        pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        _pointPipeline = [device newRenderPipelineStateWithDescriptor:pdesc error:&detail];
+        if (!_pointPipeline) {
+            setErr(error, 9, @"Failed to create point cloud pipeline.", detail);
+            return nil;
+        }
+        MTLDepthStencilDescriptor *ddesc = [MTLDepthStencilDescriptor new];
+        ddesc.depthCompareFunction = MTLCompareFunctionGreater;
+        ddesc.depthWriteEnabled = YES;
+        _pointDepthState = [device newDepthStencilStateWithDescriptor:ddesc];
     } @catch (NSException *ex) {
         setErr(error, 10, [NSString stringWithFormat:@"Renderer exception: %@", ex.reason ?: ex.name]);
         return nil;
@@ -304,6 +441,11 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
                                            offsetY:(float)offsetY
                                            offsetZ:(float)offsetZ
                                               zoom:(float)zoom
+                                              mode:(SpatialRenderMode)mode
+                                         pointSize:(float)pointSize
+                                      pointDensity:(float)pointDensity
+                                   pointMinOpacity:(float)pointMinOpacity
+                                    pointColorMode:(SpatialPointColorMode)pointColorMode
                                              error:(NSError **)error {
     @try {
         if (!commandBuffer || width == 0 || height == 0 || width > 8192 || height > 8192) {
@@ -364,23 +506,64 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
         proj.columns[2].w = -1.f;
         proj.columns[3].z = nearPlane * farPlane / (farPlane - nearPlane);
 
-        _renderDescriptor.viewports[0] = (MTLViewport){0, 0, (double)rw, (double)rh, 0, 1};
-        _renderDescriptor.viewMatrices = &view;
-        _renderDescriptor.projectionMatrices = &proj;
-        [_renderer updateViewMatrices:&view];
+        if (mode == SpatialRenderModePointCloud) {
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = _color[slot];
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0.01, 0.01, 0.015, 1.0);
+            pass.depthAttachment.texture = _depth[slot];
+            pass.depthAttachment.loadAction = MTLLoadActionClear;
+            pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+            pass.depthAttachment.clearDepth = 0.0;
 
-        NSError *detail = nil;
-        if (![_sorter encodeSorting:commandBuffer forAssets:@[_asset] sorterDescriptor:_sortDescriptor renderDescriptor:_renderDescriptor error:&detail]) {
-            setErr(error, 13, @"Sorting failed.", detail);
-            return nil;
-        }
-        MTLRenderPassDescriptor *pass = [_renderer createRenderPassDescriptorForColorTarget:_color[slot]
-                                                                                depthTarget:_depth[slot]
-                                                                       rasterizationRateMap:nil
-                                                                                      error:&detail];
-        if (!pass || ![_renderer encodeSplatting:commandBuffer withSorter:_sorter renderPassDescriptor:pass renderDescriptor:_renderDescriptor error:&detail]) {
-            setErr(error, 13, @"Splat rendering failed.", detail);
-            return nil;
+            id<MTLRenderCommandEncoder> enc = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+            if (!enc) {
+                setErr(error, 13, @"Failed to create point cloud render encoder.");
+                return nil;
+            }
+            const float density = std::clamp(pointDensity, 0.05f, 1.0f);
+            const uint32_t stride = std::max(1u, (uint32_t)std::lround(1.0f / density));
+            const NSUInteger drawCount = (_gaussianCount + stride - 1) / stride;
+            PointCloudUniforms u;
+            u.viewProj = simd_mul(proj, view);
+            u.pointSize = std::clamp(pointSize, 1.0f, 10.0f);
+            u.minOpacity = std::clamp(pointMinOpacity, 0.0f, 0.95f);
+            u.nearDepth = _nearDepth;
+            u.farDepth = _farDepth;
+            u.stride = stride;
+            u.totalCount = (uint32_t)_gaussianCount;
+            u.colorMode = (uint32_t)(pointColorMode == SpatialPointColorModeDepth ? 1 : 0);
+            u.pad = 0;
+
+            [enc setViewport:(MTLViewport){0, 0, (double)rw, (double)rh, 0, 1}];
+            [enc setRenderPipelineState:_pointPipeline];
+            [enc setDepthStencilState:_pointDepthState];
+            [enc setVertexBuffer:_buffers[1] offset:0 atIndex:0]; // positions
+            [enc setVertexBuffer:_buffers[4] offset:0 atIndex:1]; // colors
+            [enc setVertexBuffer:_buffers[0] offset:0 atIndex:2]; // alphas
+            [enc setVertexBytes:&u length:sizeof(u) atIndex:3];
+            [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:drawCount];
+            [enc endEncoding];
+        } else {
+            _renderDescriptor.viewports[0] = (MTLViewport){0, 0, (double)rw, (double)rh, 0, 1};
+            _renderDescriptor.viewMatrices = &view;
+            _renderDescriptor.projectionMatrices = &proj;
+            [_renderer updateViewMatrices:&view];
+
+            NSError *detail = nil;
+            if (![_sorter encodeSorting:commandBuffer forAssets:@[_asset] sorterDescriptor:_sortDescriptor renderDescriptor:_renderDescriptor error:&detail]) {
+                setErr(error, 13, @"Sorting failed.", detail);
+                return nil;
+            }
+            MTLRenderPassDescriptor *pass = [_renderer createRenderPassDescriptorForColorTarget:_color[slot]
+                                                                                    depthTarget:_depth[slot]
+                                                                           rasterizationRateMap:nil
+                                                                                          error:&detail];
+            if (!pass || ![_renderer encodeSplatting:commandBuffer withSorter:_sorter renderPassDescriptor:pass renderDescriptor:_renderDescriptor error:&detail]) {
+                setErr(error, 13, @"Splat rendering failed.", detail);
+                return nil;
+            }
         }
 
         CIImage *image = [CIImage imageWithMTLTexture:_color[slot] options:@{kCIImageColorSpace: (__bridge id)_linear}];
@@ -390,7 +573,7 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
         }
         image = [image imageByApplyingTransform:CGAffineTransformMake(1, 0, 0, -1, 0, (CGFloat)rh)];
         image = [image imageByApplyingTransform:CGAffineTransformMakeTranslation(((CGFloat)width - rw) / 2.0, ((CGFloat)height - rh) / 2.0)];
-        CIImage *bg = [[CIImage imageWithColor:[CIColor colorWithRed:0.03 green:0.03 blue:0.04]] imageByCroppingToRect:CGRectMake(0, 0, width, height)];
+        CIImage *bg = [[CIImage imageWithColor:[CIColor colorWithRed:0.01 green:0.01 blue:0.015]] imageByCroppingToRect:CGRectMake(0, 0, width, height)];
         [commandBuffer addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) { (void)[self gaussianCount]; }];
         return [[image imageByCompositingOverImage:bg] imageByCroppingToRect:bg.extent];
     } @catch (NSException *ex) {

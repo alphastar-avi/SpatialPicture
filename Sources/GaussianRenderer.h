@@ -5,8 +5,18 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Minimal read-only adapter over Apple's private CoreRE3DGSFoundation renderer.
-/// Accepts CVPixelBuffers directly from AlchemistBase in memory (no disk cache).
+typedef NS_ENUM(NSInteger, SpatialRenderMode) {
+    SpatialRenderModeSplats = 0,
+    SpatialRenderModePointCloud = 1,
+};
+
+typedef NS_ENUM(NSInteger, SpatialPointColorMode) {
+    SpatialPointColorModeTrueColor = 0,
+    SpatialPointColorModeDepth = 1,
+};
+
+/// Minimal read-only adapter over Apple's private CoreRE3DGSFoundation renderer,
+/// plus a native Metal point-cloud mode sharing the same GPU buffers in memory.
 @interface SpatialGaussianScene : NSObject
 
 + (BOOL)isAvailable;
@@ -28,8 +38,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) float travelDepth;
 @property(nonatomic, readonly) float focusDepth;
 
-/// Encodes sorting and splatting into commandBuffer (does not commit).
-/// offsetX/offsetY/offsetZ are normalized camera offsets in roughly -1...1.
+/// Encodes sorting/splatting or point-cloud rendering into commandBuffer (does not commit).
 - (nullable CIImage *)encodeFrameWithCommandBuffer:(id<MTLCommandBuffer>)commandBuffer
                                              width:(NSUInteger)width
                                             height:(NSUInteger)height
@@ -38,6 +47,11 @@ NS_ASSUME_NONNULL_BEGIN
                                            offsetY:(float)offsetY
                                            offsetZ:(float)offsetZ
                                               zoom:(float)zoom
+                                              mode:(SpatialRenderMode)mode
+                                         pointSize:(float)pointSize
+                                      pointDensity:(float)pointDensity
+                                   pointMinOpacity:(float)pointMinOpacity
+                                    pointColorMode:(SpatialPointColorMode)pointColorMode
                                              error:(NSError * _Nullable * _Nullable)error;
 
 @end

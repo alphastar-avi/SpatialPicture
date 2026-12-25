@@ -9,15 +9,23 @@ import UniformTypeIdentifiers
 @MainActor
 final class SpatialState: ObservableObject {
     @Published var scene: SpatialGaussianScene?
-    @Published var status: String = "Drop any photo here or press ⌘O"
+    @Published var status: String = "Drop any photo here or press Cmd+O"
     @Published var isLoading = false
     @Published var errorText: String?
     @Published var photoName: String = ""
     @Published var infoLine: String = ""
 
+    @Published var renderMode: SpatialRenderMode = .splats
     @Published var autoDrift = true
     @Published var fitToWindow = true
     @Published var depthStrength: Float = 1.0
+    @Published var driftSpeed: Float = 1.0
+
+    // Point cloud settings
+    @Published var pointSize: Float = 2.5
+    @Published var pointDensity: Float = 0.5
+    @Published var pointMinOpacity: Float = 0.15
+    @Published var pointColorMode: SpatialPointColorMode = .trueColor
 
     // Normalized interactive camera state
     var manualOffset = SIMD3<Float>(0, 0, 0)
@@ -29,6 +37,21 @@ final class SpatialState: ObservableObject {
     func resetCamera() {
         manualOffset = .zero
         zoom = 1.06
+    }
+
+    func resetSettings() {
+        depthStrength = 1.0
+        driftSpeed = 1.0
+        autoDrift = true
+        fitToWindow = true
+        pointSize = 2.5
+        pointDensity = 0.5
+        pointMinOpacity = 0.15
+        pointColorMode = .trueColor
+    }
+
+    func toggleRenderMode() {
+        renderMode = (renderMode == .splats) ? .pointCloud : .splats
     }
 
     func pickPhoto() {
@@ -131,6 +154,8 @@ final class InteractiveMTKView: MTKView {
             state?.resetCamera()
         } else if event.keyCode == 49 { // Space
             state?.autoDrift.toggle()
+        } else if event.keyCode == 35 { // P
+            state?.toggleRenderMode()
         }
     }
 
@@ -162,7 +187,7 @@ struct SpatialMetalView: NSViewRepresentable {
         view.state = state
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = false
-        view.clearColor = MTLClearColor(red: 0.03, green: 0.03, blue: 0.04, alpha: 1.0)
+        view.clearColor = MTLClearColor(red: 0.01, green: 0.01, blue: 0.015, alpha: 1.0)
         view.preferredFramesPerSecond = 60
         view.isPaused = false
         view.enableSetNeedsDisplay = false
@@ -179,7 +204,7 @@ struct SpatialMetalView: NSViewRepresentable {
         private let queue: MTLCommandQueue?
         private let ciContext: CIContext?
         private let inFlight = DispatchSemaphore(value: 2)
-        private let startTime = CACurrentMediaTime()
+        private var driftPhase: Float = 0
         private var lastFrameTime = CACurrentMediaTime()
         private let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
@@ -202,6 +227,9 @@ struct SpatialMetalView: NSViewRepresentable {
             let dt = Float(min(now - lastFrameTime, 0.05))
             lastFrameTime = now
             mtkView.stepKeyboard(dt: dt)
+            if state.autoDrift {
+                driftPhase += dt * state.driftSpeed
+            }
 
             guard let scene = state.scene,
                   let queue,
@@ -220,10 +248,9 @@ struct SpatialMetalView: NSViewRepresentable {
                 return
             }
 
-            let t = Float(now - startTime)
-            let driftX: Float = state.autoDrift ? sin(t * 0.65) * 0.48 : 0
-            let driftY: Float = state.autoDrift ? sin(t * 0.42 + 1.1) * 0.22 : 0
-            let driftZ: Float = state.autoDrift ? cos(t * 0.50) * 0.12 : 0
+            let driftX: Float = state.autoDrift ? sin(driftPhase * 0.65) * 0.48 : 0
+            let driftY: Float = state.autoDrift ? sin(driftPhase * 0.42 + 1.1) * 0.22 : 0
+            let driftZ: Float = state.autoDrift ? cos(driftPhase * 0.50) * 0.12 : 0
             let s = state.depthStrength
 
             do {
@@ -235,7 +262,12 @@ struct SpatialMetalView: NSViewRepresentable {
                     offsetX: (state.manualOffset.x + driftX) * s,
                     offsetY: (state.manualOffset.y + driftY) * s,
                     offsetZ: (state.manualOffset.z + driftZ) * s,
-                    zoom: state.zoom
+                    zoom: state.zoom,
+                    mode: state.renderMode,
+                    pointSize: state.pointSize,
+                    pointDensity: state.pointDensity,
+                    pointMinOpacity: state.pointMinOpacity,
+                    pointColorMode: state.pointColorMode
                 )
                 let dest = CIRenderDestination(
                     width: w,
@@ -257,13 +289,96 @@ struct SpatialMetalView: NSViewRepresentable {
 
 // MARK: - Minimal SwiftUI Shell
 
+struct SettingsPopover: View {
+    @ObservedObject var state: SpatialState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Settings")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Render Mode").font(.caption).foregroundStyle(.secondary)
+                Picker("", selection: $state.renderMode) {
+                    Text("Splats").tag(SpatialRenderMode.splats)
+                    Text("Point Cloud").tag(SpatialRenderMode.pointCloud)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Point Cloud").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+
+                HStack {
+                    Text("Color").font(.caption)
+                    Spacer()
+                    Picker("", selection: $state.pointColorMode) {
+                        Text("True Color").tag(SpatialPointColorMode.trueColor)
+                        Text("Depth").tag(SpatialPointColorMode.depth)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 155)
+                }
+
+                labeledSlider("Point Size", value: $state.pointSize, range: 1...8, format: "%.1f px")
+                labeledSlider("Density", value: $state.pointDensity, range: 0.05...1.0, format: "%.0f%%", scale: 100)
+                labeledSlider("Opacity Cutoff", value: $state.pointMinOpacity, range: 0...0.9, format: "%.2f")
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Camera").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                labeledSlider("Depth Strength", value: $state.depthStrength, range: 0...2.5, format: "%.1f×")
+                labeledSlider("Drift Speed", value: $state.driftSpeed, range: 0.2...2.0, format: "%.1f×")
+
+                HStack {
+                    Toggle("Auto-Drift", isOn: $state.autoDrift)
+                    Spacer()
+                    Toggle("Fit", isOn: $state.fitToWindow)
+                }
+                .font(.caption)
+            }
+
+            Divider()
+
+            HStack {
+                Button("Reset Camera") { state.resetCamera() }
+                Spacer()
+                Button("Reset Settings") { state.resetSettings() }
+            }
+            .controlSize(.small)
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+
+    private func labeledSlider(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, format: String, scale: Float = 1) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).font(.caption)
+                Spacer()
+                Text(String(format: format, value.wrappedValue * scale))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range)
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var state: SpatialState
     @State private var isDropTargeted = false
+    @State private var showSettings = false
 
     var body: some View {
         ZStack {
-            Color(red: 0.03, green: 0.03, blue: 0.04).ignoresSafeArea()
+            Color(red: 0.01, green: 0.01, blue: 0.015).ignoresSafeArea()
 
             if state.scene != nil {
                 SpatialMetalView(state: state)
@@ -344,28 +459,35 @@ struct ContentView: View {
     }
 
     private var controlBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Button("Open…") { state.pickPhoto() }
                 .keyboardShortcut("o", modifiers: .command)
+
+            Picker("", selection: $state.renderMode) {
+                Text("Splats").tag(SpatialRenderMode.splats)
+                Text("Points").tag(SpatialRenderMode.pointCloud)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 126)
+            .help("Toggle Splats / Point Cloud (P)")
 
             Toggle("Drift", isOn: $state.autoDrift)
                 .toggleStyle(.button)
                 .help("Toggle gentle parallax motion (Space)")
 
-            Toggle(state.fitToWindow ? "Fit" : "Fill", isOn: $state.fitToWindow)
-                .toggleStyle(.button)
-
-            HStack(spacing: 6) {
-                Text("Depth").font(.caption).foregroundStyle(.secondary)
-                Slider(value: $state.depthStrength, in: 0...2.5)
-                    .frame(width: 90)
-                Text(String(format: "%.1f×", state.depthStrength))
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 30, alignment: .trailing)
-            }
-
             Button("Reset") { state.resetCamera() }
                 .help("Reset view (R)")
+
+            Button {
+                showSettings.toggle()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+            }
+            .help("Settings")
+            .popover(isPresented: $showSettings, arrowEdge: .top) {
+                SettingsPopover(state: state)
+            }
 
             Spacer(minLength: 10)
 
@@ -384,7 +506,7 @@ struct ContentView: View {
     }
 }
 
-// MARK: - App Entry Point (supports optional CLI photo path or --smoke-test <photo>)
+// MARK: - App Entry Point
 
 @main
 struct SpatialPictureApp: App {
@@ -394,8 +516,21 @@ struct SpatialPictureApp: App {
         let args = CommandLine.arguments
         if args.count >= 3 && args[1] == "--smoke-test" {
             let url = URL(fileURLWithPath: args[2])
-            let outURL = args.count >= 4 ? URL(fileURLWithPath: args[3]) : nil
-            Self.runSmokeTest(url: url, outputURL: outURL)
+            let remaining = Array(args.dropFirst(3))
+            var outURL: URL?
+            var mode: SpatialRenderMode = .splats
+            var colorMode: SpatialPointColorMode = .trueColor
+            for arg in remaining {
+                if arg == "--points" {
+                    mode = .pointCloud
+                } else if arg == "--depth-points" {
+                    mode = .pointCloud
+                    colorMode = .depth
+                } else if !arg.hasPrefix("-") {
+                    outURL = URL(fileURLWithPath: arg)
+                }
+            }
+            Self.runSmokeTest(url: url, outputURL: outURL, mode: mode, colorMode: colorMode)
             exit(0)
         }
     }
@@ -418,7 +553,7 @@ struct SpatialPictureApp: App {
         .defaultSize(width: 1120, height: 740)
     }
 
-    private static func runSmokeTest(url: URL, outputURL: URL?) {
+    private static func runSmokeTest(url: URL, outputURL: URL?, mode: SpatialRenderMode, colorMode: SpatialPointColorMode) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {
             fputs("ERROR: No Metal device\n", stderr)
@@ -439,7 +574,12 @@ struct SpatialPictureApp: App {
                 offsetX: 0.45,
                 offsetY: 0.0,
                 offsetZ: 0.0,
-                zoom: 1.06
+                zoom: 1.06,
+                mode: mode,
+                pointSize: 2.5,
+                pointDensity: 0.5,
+                pointMinOpacity: 0.15,
+                pointColorMode: colorMode
             )
             let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
             var pngData: Data?
@@ -468,12 +608,12 @@ struct SpatialPictureApp: App {
                 print("[smoke] saved \(out.path) (\(data.count) bytes)")
             }
             print(String(
-                format: "OK: %@ (%dx%d), %lu splats, focal=%.1fpx, inference=%.2fs, frame=%dx%d",
+                format: "OK: %@ (%dx%d), %lu splats, mode=%@, inference=%.2fs, frame=%dx%d",
                 loaded.photoName,
                 Int(loaded.imageSize.width),
                 Int(loaded.imageSize.height),
                 loaded.scene.gaussianCount,
-                loaded.focalLengthPx,
+                mode == .pointCloud ? (colorMode == .depth ? "point-cloud-depth" : "point-cloud") : "splats",
                 loaded.inferenceSeconds,
                 Int(image.extent.width),
                 Int(image.extent.height)
