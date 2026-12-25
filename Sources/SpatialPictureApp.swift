@@ -10,7 +10,9 @@ import UniformTypeIdentifiers
 final class SpatialState: ObservableObject {
     @Published var scene: SpatialGaussianScene?
     @Published var status: String = ""
+    @Published var toast: String?
     @Published var isLoading = false
+    @Published var errorTitle: String = "Unable to Process Photo"
     @Published var errorText: String?
     @Published var photoName: String = ""
     @Published var imageSizeText: String = "—"
@@ -36,8 +38,10 @@ final class SpatialState: ObservableObject {
 
     // Normalized interactive camera offset (X, Y, Z)
     var manualOffset = SIMD3<Float>(0, 0, 0)
+    var pendingSnapshotURL: URL?
 
     let device: MTLDevice? = MTLCreateSystemDefaultDevice()
+    lazy var commandQueue: MTLCommandQueue? = device?.makeCommandQueue()
     private let worker = DispatchQueue(label: "spatial.picture.worker", qos: .userInitiated)
 
     init() {
@@ -99,7 +103,7 @@ final class SpatialState: ObservableObject {
     }
 
     func saveSnapshot() {
-        guard let scene, let device, let queue = device.makeCommandQueue() else { return }
+        guard scene != nil, device != nil, commandQueue != nil else { return }
         let baseName = photoName.isEmpty ? "SpatialPicture" : (photoName as NSString).deletingPathExtension
         let suffix = renderMode == .pointCloud ? (pointColorMode == .depth ? "depth-points" : "points") : "splats"
         let panel = NSSavePanel()
@@ -107,72 +111,21 @@ final class SpatialState: ObservableObject {
         panel.nameFieldStringValue = "\(baseName)-\(suffix).png"
         panel.allowedContentTypes = [.png]
         guard panel.runModal() == .OK, let outURL = panel.url else { return }
+        pendingSnapshotURL = outURL
+    }
 
-        let w = max(Int(scene.sourceSize.width), 1)
-        let h = max(Int(scene.sourceSize.height), 1)
-        let scale = min(1.0, 2048.0 / Double(max(w, h)))
-        let outW = max(1, Int((Double(w) * scale).rounded()))
-        let outH = max(1, Int((Double(h) * scale).rounded()))
-
-        let offset = manualOffset * depthStrength
-        let zoomVal = zoom
-        let fitVal = fitToWindow
-        let modeVal = renderMode
-        let pSize = pointSize
-        let pDensity = pointDensity
-        let pOpacity = pointMinOpacity
-        let pColor = pointColorMode
-
-        nonisolated(unsafe) let mtlDevice = device
-        nonisolated(unsafe) let mtlQueue = queue
-        nonisolated(unsafe) let activeScene = scene
-
-        worker.async {
-            do {
-                guard let cmd = mtlQueue.makeCommandBuffer() else {
-                    throw NSError(domain: "SpatialPicture", code: 20, userInfo: [NSLocalizedDescriptionKey: "Could not create Metal command buffer."])
-                }
-                let image = try activeScene.encodeFrame(
-                    with: cmd,
-                    width: UInt(outW),
-                    height: UInt(outH),
-                    fit: fitVal,
-                    offsetX: offset.x,
-                    offsetY: offset.y,
-                    offsetZ: offset.z,
-                    zoom: zoomVal,
-                    mode: modeVal,
-                    pointSize: pSize,
-                    pointDensity: pDensity,
-                    pointMinOpacity: pOpacity,
-                    pointColorMode: pColor
-                )
-                let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
-                texDesc.usage = [.renderTarget, .shaderRead]
-                texDesc.storageMode = .shared
-                guard let tex = mtlDevice.makeTexture(descriptor: texDesc),
-                      let srgb = CGColorSpace(name: CGColorSpace.sRGB) else {
-                    throw NSError(domain: "SpatialPicture", code: 21, userInfo: [NSLocalizedDescriptionKey: "Could not allocate export texture."])
-                }
-                let ctx = CIContext(mtlDevice: mtlDevice, options: [.cacheIntermediates: false])
-                let dest = CIRenderDestination(width: outW, height: outH, pixelFormat: .bgra8Unorm, commandBuffer: cmd, mtlTextureProvider: { tex })
-                dest.colorSpace = srgb
-                try ctx.startTask(toRender: image, to: dest)
-                cmd.commit()
-                cmd.waitUntilCompleted()
-                if let err = cmd.error { throw err }
-                guard let ciOut = CIImage(mtlTexture: tex, options: [.colorSpace: srgb])?
-                    .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: CGFloat(-outH))),
-                      let png = ctx.pngRepresentation(of: ciOut, format: .RGBA8, colorSpace: srgb) else {
-                    throw NSError(domain: "SpatialPicture", code: 22, userInfo: [NSLocalizedDescriptionKey: "Could not encode PNG snapshot."])
-                }
-                try png.write(to: outURL, options: .atomic)
-            } catch {
-                DispatchQueue.main.async {
-                    self.errorText = "Snapshot failed: \(error.localizedDescription)"
-                }
+    func showToast(_ message: String) {
+        toast = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if self.toast == message {
+                self.toast = nil
             }
         }
+    }
+
+    func reportError(title: String, message: String) {
+        errorTitle = title
+        errorText = message
     }
 
     func load(url: URL) {
@@ -207,7 +160,7 @@ final class SpatialState: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.errorText = error.localizedDescription
+                    self.reportError(title: "Unable to Process Photo", message: error.localizedDescription)
                     self.isLoading = false
                     self.status = ""
                 }
@@ -326,7 +279,7 @@ struct SpatialMetalView: NSViewRepresentable {
         @MainActor
         init(state: SpatialState) {
             self.state = state
-            self.queue = state.device?.makeCommandQueue()
+            self.queue = state.commandQueue
             if let device = state.device {
                 self.ciContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
             } else {
@@ -393,6 +346,61 @@ struct SpatialMetalView: NSViewRepresentable {
                 )
                 dest.colorSpace = srgb
                 try ciContext.startTask(toRender: image, to: dest)
+
+                if let snapshotURL = state.pendingSnapshotURL, let device = state.device {
+                    state.pendingSnapshotURL = nil
+                    let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+                        pixelFormat: .bgra8Unorm,
+                        width: w,
+                        height: h,
+                        mipmapped: false
+                    )
+                    texDesc.usage = [.renderTarget, .shaderRead]
+                    texDesc.storageMode = .shared
+                    if let snapTex = device.makeTexture(descriptor: texDesc) {
+                        let snapDest = CIRenderDestination(
+                            width: w,
+                            height: h,
+                            pixelFormat: .bgra8Unorm,
+                            commandBuffer: cmd,
+                            mtlTextureProvider: { snapTex }
+                        )
+                        snapDest.colorSpace = srgb
+                        try ciContext.startTask(toRender: image, to: snapDest)
+                        let srgbSpace = srgb
+                        let heightFloat = CGFloat(h)
+                        nonisolated(unsafe) let exportTex = snapTex
+                        cmd.addCompletedHandler { completed in
+                            if let err = completed.error {
+                                DispatchQueue.main.async {
+                                    self.state.reportError(title: "Snapshot Failed", message: err.localizedDescription)
+                                }
+                                return
+                            }
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                do {
+                                    let pngCtx = CIContext(options: [.cacheIntermediates: false])
+                                    guard let ciOut = CIImage(mtlTexture: exportTex, options: [.colorSpace: srgbSpace])?
+                                        .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -heightFloat)),
+                                          let png = pngCtx.pngRepresentation(of: ciOut, format: .RGBA8, colorSpace: srgbSpace) else {
+                                        throw NSError(domain: "SpatialPicture", code: 22, userInfo: [NSLocalizedDescriptionKey: "Could not encode PNG snapshot."])
+                                    }
+                                    try png.write(to: snapshotURL, options: .atomic)
+                                    DispatchQueue.main.async {
+                                        self.state.showToast("Saved \(snapshotURL.lastPathComponent)")
+                                    }
+                                } catch {
+                                    DispatchQueue.main.async {
+                                        self.state.reportError(title: "Snapshot Failed", message: error.localizedDescription)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        state.reportError(title: "Snapshot Failed", message: "Could not allocate export texture.")
+                    }
+                }
+
                 cmd.present(drawable)
                 cmd.commit()
             } catch {
@@ -562,7 +570,7 @@ struct ContentView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.yellow)
                         .font(.title2)
-                    Text("Unable to Process Photo")
+                    Text(state.errorTitle)
                         .font(.headline)
                     Text(errorText)
                         .font(.callout)
@@ -579,6 +587,22 @@ struct ContentView: View {
                 .padding(24)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.08)))
+            }
+
+            if let toast = state.toast {
+                VStack {
+                    Spacer()
+                    Label(toast, systemImage: "checkmark.circle.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
+                        .padding(.bottom, 18)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
 
             if isDropTargeted {
