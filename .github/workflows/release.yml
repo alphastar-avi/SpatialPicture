@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check Xcode toolchain
+        run: |
+          xcodebuild -version
+          xcrun --show-sdk-version
+
+      - name: Build SpatialPicture.app
+        env:
+          SPATIAL_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
+        run: |
+          export SPATIAL_VERSION="${SPATIAL_VERSION#v}"
+          export SPATIAL_VERSION="${SPATIAL_VERSION%%-*}"
+          export SPATIAL_BUILD="${GITHUB_RUN_NUMBER:-1}"
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Package zip and checksum
+        id: package
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            TAG="dev-${GITHUB_RUN_NUMBER}"
+          fi
+          ARCHIVE="SpatialPicture-${TAG}-macOS-arm64.zip"
+          ditto -c -k --keepParent build/SpatialPicture.app "$ARCHIVE"
+          shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+          echo "checksum=${ARCHIVE}.sha256" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifact (manual run)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.archive }}
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksum }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          SHA="$(awk '{print $1}' "$CHECKSUM")"
+          cat > release-notes.md <<EOF
+          ## Install
+
+          This app is ad-hoc signed (not notarized). After downloading and unzipping \`${ARCHIVE}\`, move \`SpatialPicture.app\` into \`/Applications\` and run:
+
+          \`\`\`sh
+          xattr -cr /Applications/SpatialPicture.app
+          chmod +x /Applications/SpatialPicture.app/Contents/MacOS/SpatialPicture
+          open /Applications/SpatialPicture.app
+          \`\`\`
+
+          Open a photo directly from Terminal:
+
+          \`\`\`sh
+          open /Applications/SpatialPicture.app --args /path/to/photo.jpg
+          \`\`\`
+
+          ## Requirements
+
+          - Apple Silicon Mac running macOS 27
+          - macOS Photos spatial assets (\`/System/Library/AssetsV2/com_apple_MobileAsset_UAF_Photos_SpatialPhotosRelive\`)
+
+          ## Checksum (SHA-256)
+
+          \`\`\`
+          ${SHA}  ${ARCHIVE}
+          \`\`\`
+          EOF
+          gh release create "$TAG" "$ARCHIVE" "$CHECKSUM" \
+            --title "SpatialPicture ${TAG}" \
+            --notes-file release-notes.md
