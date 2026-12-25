@@ -47,7 +47,8 @@ Headless smoke test:
 ## Controls
 
 - Toolbar `Splats` / `Point Cloud` picker or `P`: switch render mode
-- Right Inspector (`Opt+Cmd+I`): framing, point color (`True Color` / `Depth Map`), point size, density, opacity cutoff, depth strength, drift speed, zoom, camera presets, snapshot export, and scene info
+- `Set Wallpaper` button: apply the current view (Splats, Point Cloud, or Depth Map) as a live desktop wallpaper driven by accelerometer or AirPods head motion
+- Right Inspector (`Opt+Cmd+I`): framing, point color (`True Color` / `Depth Map`), point size, density, opacity cutoff, desktop wallpaper controls, accelerometer/motion settings (source, sensitivity, smoothing, deadzone, sample rate, invert, calibrate), depth strength, drift speed, zoom, camera presets, snapshot export, and scene info
 - Drag / `WASD` / Arrow keys (`Q`/`E` for vertical): move camera
 - Scroll / Pinch: zoom in/out
 - `Space`: toggle auto-drift

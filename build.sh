@@ -27,13 +27,16 @@ xcrun clang++ -O2 -std=c++17 -target arm64-apple-macos27.0 -fobjc-arc \
 echo "Compiling SpatialPicture..."
 xcrun swiftc -O -parse-as-library -target arm64-apple-macos27.0 \
   -I Stubs -L Stubs -lAlchemistBase \
+  -framework IOKit -framework CoreMotion \
   -import-objc-header Sources/GaussianRenderer.h \
   "$tmp/GaussianRenderer.o" -lc++ \
   Sources/SpatialPipeline.swift \
+  Sources/MotionSensor.swift \
+  Sources/WallpaperHost.swift \
   Sources/SpatialPictureApp.swift \
   -o "$app/Contents/MacOS/SpatialPicture"
 
-version="${SPATIAL_VERSION:-0.1.0}"
+version="${SPATIAL_VERSION:-0.3.0}"
 build_number="${SPATIAL_BUILD:-1}"
 
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -48,6 +51,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$build_number</string>
   <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMotionUsageDescription</key><string>Use AirPods head motion to drive live 3D depth parallax on the preview and desktop wallpaper.</string>
 </dict></plist>
 PLIST
 

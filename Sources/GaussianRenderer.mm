@@ -313,21 +313,6 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
             return nil;
         }
 
-        _asset = [NSClassFromString(@"GSAsset") new];
-        _asset.numGaussians = (unsigned)count;
-        _asset.numFeatures = 3;
-        _asset.maxCoeff = 1;
-        _asset.activationScale = 0;
-        _asset.activationOpacity = 0;
-        _asset.maxFrames = 1;
-        _asset.modelMatrix = matrix_identity_float4x4;
-        _asset.cgColorSpace = _linear;
-        [_asset setAlphas:alphaBuf withFormat:MTLAttributeFormatHalf stride:2 offset:0];
-        [_asset setCoords:posBuf withFormat:MTLAttributeFormatHalf3 stride:6 offset:0];
-        [_asset setScales:scaleBuf withFormat:MTLAttributeFormatHalf3 stride:6 offset:0];
-        [_asset setRots:rotBuf withFormat:MTLAttributeFormatHalf4 stride:8 offset:0];
-        [_asset setFeatures:colorBuf withFormat:MTLAttributeFormatHalf3 stride:6 offset:0];
-
         const __fp16 *pos = static_cast<const __fp16 *>(posBuf.contents);
         const NSUInteger grid = static_cast<NSUInteger>(std::sqrt(count / 2));
         if (grid < 8) {
@@ -372,61 +357,115 @@ static id<MTLBuffer> packBuffer(id<MTLDevice> device,
         _nearDepth = nearDepth;
         _farDepth = std::max(farDepth, _nearDepth + 0.02f);
 
-        id<MTLCommandQueue> prepQueue = [device newCommandQueue];
-        id<MTLCommandBuffer> prep = [prepQueue commandBuffer];
-        if (!prep || ![_asset computeCovariancesWith:prep error:&detail] ||
-            ![_asset prepareWithCommandBuffer:prep error:&detail]) {
-            setErr(error, 8, @"Failed to prepare Gaussian asset.", detail);
+        if (![self setupPipelinesWithError:&detail]) {
+            if (error) *error = detail;
             return nil;
         }
-        [prep commit];
-        [prep waitUntilCompleted];
-        if (prep.status != MTLCommandBufferStatusCompleted) {
-            setErr(error, 8, @"GPU preparation failed.", prep.error);
-            return nil;
-        }
-
-        _renderer = [(GSRenderer *)[NSClassFromString(@"GSRenderer") alloc] initWithDevice:device
-                                                                          colorPixelFormat:MTLPixelFormatRGBA16Float
-                                                                          depthPixelFormat:MTLPixelFormatDepth32Float
-                                                                                     error:&detail];
-        _sorter = [(GSSorter *)[NSClassFromString(@"GSSorter") alloc] initWithDevice:device forAssets:@[_asset] error:&detail];
-        _sortDescriptor = [NSClassFromString(@"GSSorterDescriptor") new];
-        _renderDescriptor = [(GSRenderDescriptor *)[NSClassFromString(@"GSRenderDescriptor") alloc] initForMaxCameras:1];
-        if (!_renderer || !_sorter || !_sortDescriptor || !_renderDescriptor || !_renderDescriptor.viewports) {
-            setErr(error, 9, @"Failed to initialize Gaussian renderer.", detail);
-            return nil;
-        }
-        _sortDescriptor.cullingMode = 0;
-        _renderDescriptor.degree = 0;
-
-        // Build lightweight Metal pipeline for point-cloud mode.
-        id<MTLLibrary> lib = [device newLibraryWithSource:kPointCloudShaderSource options:nil error:&detail];
-        id<MTLFunction> vfn = [lib newFunctionWithName:@"point_vertex"];
-        id<MTLFunction> ffn = [lib newFunctionWithName:@"point_fragment"];
-        if (!lib || !vfn || !ffn) {
-            setErr(error, 9, @"Failed to compile point cloud shaders.", detail);
-            return nil;
-        }
-        MTLRenderPipelineDescriptor *pdesc = [MTLRenderPipelineDescriptor new];
-        pdesc.vertexFunction = vfn;
-        pdesc.fragmentFunction = ffn;
-        pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        _pointPipeline = [device newRenderPipelineStateWithDescriptor:pdesc error:&detail];
-        if (!_pointPipeline) {
-            setErr(error, 9, @"Failed to create point cloud pipeline.", detail);
-            return nil;
-        }
-        MTLDepthStencilDescriptor *ddesc = [MTLDepthStencilDescriptor new];
-        ddesc.depthCompareFunction = MTLCompareFunctionGreater;
-        ddesc.depthWriteEnabled = YES;
-        _pointDepthState = [device newDepthStencilStateWithDescriptor:ddesc];
     } @catch (NSException *ex) {
         setErr(error, 10, [NSString stringWithFormat:@"Renderer exception: %@", ex.reason ?: ex.name]);
         return nil;
     }
     return self;
+}
+
+- (nullable instancetype)cloneWithError:(NSError **)error {
+    SpatialGaussianScene *copy = [super init];
+    if (!copy) return nil;
+    return [self populateClone:copy error:error];
+}
+
+- (nullable instancetype)populateClone:(SpatialGaussianScene *)copy error:(NSError **)error {
+    @try {
+        copy->_device = _device;
+        copy->_buffers = _buffers;
+        copy->_gaussianCount = _gaussianCount;
+        copy->_sourceSize = _sourceSize;
+        copy->_focusDepth = _focusDepth;
+        copy->_travelDepth = _travelDepth;
+        copy->_nearDepth = _nearDepth;
+        copy->_farDepth = _farDepth;
+        copy->_pointPipeline = _pointPipeline;
+        copy->_pointDepthState = _pointDepthState;
+        copy->_linear = CGColorSpaceRetain(_linear);
+        NSError *detail = nil;
+        if (![copy setupGaussianPipelineWithError:&detail]) {
+            if (error) *error = detail;
+            return nil;
+        }
+        return copy;
+    } @catch (NSException *ex) {
+        setErr(error, 10, [NSString stringWithFormat:@"Clone exception: %@", ex.reason ?: ex.name]);
+        return nil;
+    }
+}
+
+- (BOOL)setupGaussianPipelineWithError:(NSError **)error {
+    NSError *detail = nil;
+    _asset = [NSClassFromString(@"GSAsset") new];
+    _asset.numGaussians = (unsigned)_gaussianCount;
+    _asset.numFeatures = 3;
+    _asset.maxCoeff = 1;
+    _asset.activationScale = 0;
+    _asset.activationOpacity = 0;
+    _asset.maxFrames = 1;
+    _asset.modelMatrix = matrix_identity_float4x4;
+    _asset.cgColorSpace = _linear;
+    [_asset setAlphas:_buffers[0] withFormat:MTLAttributeFormatHalf stride:2 offset:0];
+    [_asset setCoords:_buffers[1] withFormat:MTLAttributeFormatHalf3 stride:6 offset:0];
+    [_asset setScales:_buffers[2] withFormat:MTLAttributeFormatHalf3 stride:6 offset:0];
+    [_asset setRots:_buffers[3] withFormat:MTLAttributeFormatHalf4 stride:8 offset:0];
+    [_asset setFeatures:_buffers[4] withFormat:MTLAttributeFormatHalf3 stride:6 offset:0];
+
+    id<MTLCommandQueue> prepQueue = [_device newCommandQueue];
+    id<MTLCommandBuffer> prep = [prepQueue commandBuffer];
+    if (!prep || ![_asset computeCovariancesWith:prep error:&detail] ||
+        ![_asset prepareWithCommandBuffer:prep error:&detail]) {
+        return setErr(error, 8, @"Failed to prepare Gaussian asset.", detail);
+    }
+    [prep commit];
+    [prep waitUntilCompleted];
+    if (prep.status != MTLCommandBufferStatusCompleted) {
+        return setErr(error, 8, @"GPU preparation failed.", prep.error);
+    }
+
+    _renderer = [(GSRenderer *)[NSClassFromString(@"GSRenderer") alloc] initWithDevice:_device
+                                                                      colorPixelFormat:MTLPixelFormatRGBA16Float
+                                                                      depthPixelFormat:MTLPixelFormatDepth32Float
+                                                                                 error:&detail];
+    _sorter = [(GSSorter *)[NSClassFromString(@"GSSorter") alloc] initWithDevice:_device forAssets:@[_asset] error:&detail];
+    _sortDescriptor = [NSClassFromString(@"GSSorterDescriptor") new];
+    _renderDescriptor = [(GSRenderDescriptor *)[NSClassFromString(@"GSRenderDescriptor") alloc] initForMaxCameras:1];
+    if (!_renderer || !_sorter || !_sortDescriptor || !_renderDescriptor || !_renderDescriptor.viewports) {
+        return setErr(error, 9, @"Failed to initialize Gaussian renderer.", detail);
+    }
+    _sortDescriptor.cullingMode = 0;
+    _renderDescriptor.degree = 0;
+    return YES;
+}
+
+- (BOOL)setupPipelinesWithError:(NSError **)error {
+    if (![self setupGaussianPipelineWithError:error]) return NO;
+    NSError *detail = nil;
+    id<MTLLibrary> lib = [_device newLibraryWithSource:kPointCloudShaderSource options:nil error:&detail];
+    id<MTLFunction> vfn = [lib newFunctionWithName:@"point_vertex"];
+    id<MTLFunction> ffn = [lib newFunctionWithName:@"point_fragment"];
+    if (!lib || !vfn || !ffn) {
+        return setErr(error, 9, @"Failed to compile point cloud shaders.", detail);
+    }
+    MTLRenderPipelineDescriptor *pdesc = [MTLRenderPipelineDescriptor new];
+    pdesc.vertexFunction = vfn;
+    pdesc.fragmentFunction = ffn;
+    pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    pdesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    _pointPipeline = [_device newRenderPipelineStateWithDescriptor:pdesc error:&detail];
+    if (!_pointPipeline) {
+        return setErr(error, 9, @"Failed to create point cloud pipeline.", detail);
+    }
+    MTLDepthStencilDescriptor *ddesc = [MTLDepthStencilDescriptor new];
+    ddesc.depthCompareFunction = MTLCompareFunctionGreater;
+    ddesc.depthWriteEnabled = YES;
+    _pointDepthState = [_device newDepthStencilStateWithDescriptor:ddesc];
+    return YES;
 }
 
 - (void)dealloc {

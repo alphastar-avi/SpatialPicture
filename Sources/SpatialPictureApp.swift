@@ -36,6 +36,14 @@ final class SpatialState: ObservableObject {
     @Published var pointMinOpacity: Float = 0.15
     @Published var pointColorMode: SpatialPointColorMode = .trueColor
 
+    // Accelerometer / head-tracking preview toggle
+    @Published var motionInPreview: Bool = false {
+        didSet { syncMotionDemand() }
+    }
+
+    let sensor = MotionSensor()
+    let wallpaper = WallpaperHost()
+
     // Normalized interactive camera offset (X, Y, Z)
     var manualOffset = SIMD3<Float>(0, 0, 0)
     var pendingSnapshotURL: URL?
@@ -45,7 +53,18 @@ final class SpatialState: ObservableObject {
     private let worker = DispatchQueue(label: "spatial.picture.worker", qos: .userInitiated)
 
     init() {
+        wallpaper.onDemandChange = { [weak self] in
+            self?.syncMotionDemand()
+        }
         checkModels()
+    }
+
+    func syncMotionDemand() {
+        sensor.setDemand(
+            preview: motionInPreview && scene != nil,
+            wallpaper: wallpaper.isActive && !wallpaper.isPaused,
+            wallpaperOccluded: wallpaper.isOccluded
+        )
     }
 
     func checkModels() {
@@ -91,6 +110,33 @@ final class SpatialState: ObservableObject {
         renderMode = (renderMode == .splats) ? .pointCloud : .splats
     }
 
+    func setAsWallpaper() {
+        guard let scene, let device else { return }
+        let snap = WallpaperSnapshot(
+            photoName: photoName.isEmpty ? "Scene" : photoName,
+            renderMode: renderMode,
+            pointSize: pointSize,
+            pointDensity: pointDensity,
+            pointMinOpacity: pointMinOpacity,
+            pointColorMode: pointColorMode,
+            depthStrength: depthStrength,
+            fitToWindow: fitToWindow,
+            baseOffset: manualOffset,
+            zoom: zoom
+        )
+        do {
+            try wallpaper.activate(sourceScene: scene, device: device, snapshot: snap, sensor: sensor)
+            showToast("Wallpaper set: \(snap.modeLabel)")
+        } catch {
+            reportError(title: "Wallpaper Failed", message: error.localizedDescription)
+        }
+    }
+
+    func stopWallpaper() {
+        wallpaper.stop()
+        showToast("Wallpaper stopped")
+    }
+
     func pickPhoto() {
         let panel = NSOpenPanel()
         panel.title = "Open Photo"
@@ -116,7 +162,7 @@ final class SpatialState: ObservableObject {
 
     func showToast(_ message: String) {
         toast = message
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
             if self.toast == message {
                 self.toast = nil
             }
@@ -155,6 +201,7 @@ final class SpatialState: ObservableObject {
                     self.modelsReady = true
                     self.modelsMessage = "SpatialPhotosRelive ready (read-only)"
                     self.resetCamera()
+                    self.syncMotionDemand()
                     self.isLoading = false
                     self.status = ""
                 }
@@ -319,6 +366,7 @@ struct SpatialMetalView: NSViewRepresentable {
             let driftX: Float = state.autoDrift ? sin(driftPhase * 0.65) * 0.48 : 0
             let driftY: Float = state.autoDrift ? sin(driftPhase * 0.42 + 1.1) * 0.22 : 0
             let driftZ: Float = state.autoDrift ? cos(driftPhase * 0.50) * 0.12 : 0
+            let motion = state.motionInPreview ? state.sensor.offset : .zero
             let s = state.depthStrength
 
             do {
@@ -327,8 +375,8 @@ struct SpatialMetalView: NSViewRepresentable {
                     width: UInt(w),
                     height: UInt(h),
                     fit: state.fitToWindow,
-                    offsetX: (state.manualOffset.x + driftX) * s,
-                    offsetY: (state.manualOffset.y + driftY) * s,
+                    offsetX: (state.manualOffset.x + driftX + motion.x) * s,
+                    offsetY: (state.manualOffset.y + driftY + motion.y) * s,
                     offsetZ: (state.manualOffset.z + driftZ) * s,
                     zoom: state.zoom,
                     mode: state.renderMode,
@@ -414,6 +462,8 @@ struct SpatialMetalView: NSViewRepresentable {
 
 struct InspectorView: View {
     @ObservedObject var state: SpatialState
+    @ObservedObject var sensor: MotionSensor
+    @ObservedObject var wallpaper: WallpaperHost
 
     var body: some View {
         Form {
@@ -451,8 +501,79 @@ struct InspectorView: View {
                 }
             } header: {
                 Text("Point Cloud")
+            }
+
+            Section {
+                LabeledContent("Status", value: wallpaper.summary)
+                    .font(.caption)
+
+                Button {
+                    state.setAsWallpaper()
+                } label: {
+                    Label(wallpaper.isActive ? "Update Wallpaper" : "Set as Wallpaper", systemImage: "macwindow.on.rectangle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .disabled(state.scene == nil)
+
+                if wallpaper.isActive {
+                    HStack(spacing: 8) {
+                        Button(wallpaper.isPaused ? "Resume" : "Pause") {
+                            wallpaper.isPaused.toggle()
+                        }
+                        Spacer()
+                        Button("Stop Wallpaper", role: .destructive) {
+                            state.stopWallpaper()
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            } header: {
+                Text("Desktop Wallpaper")
             } footer: {
-                Text("Adjust point size, sampling density, opacity filtering, and depth coloring.")
+                Text("Uses the current view (Splats, Point Cloud, or Depth Map). Pauses automatically when covered or resting.")
+            }
+
+            Section {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(sensorStatusColor)
+                        .frame(width: 7, height: 7)
+                    Text(sensor.engineState.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+
+                Picker("Source", selection: $sensor.motionSource) {
+                    Text("Mac").tag(MotionSource.mac)
+                    Text("AirPods").tag(MotionSource.airpods)
+                }
+                .pickerStyle(.segmented)
+
+                Toggle("Use in Preview", isOn: $state.motionInPreview)
+
+                sliderRowD("Sensitivity", value: $sensor.sensitivity, range: 0.1...2.5, format: "%.2f×")
+                sliderRowD("Smoothing", value: $sensor.userSmoothing, range: 0.0...1.0, format: "%.0f%%", scale: 100)
+                sliderRowD("Deadzone", value: $sensor.idleDeadzone, range: 50...16000, format: "%.0f")
+                sliderRowD("Sample Rate", value: $sensor.samplingRate, range: 5...100, format: "%.0f Hz")
+
+                HStack {
+                    Toggle("Invert X", isOn: $sensor.invertX)
+                    Spacer()
+                    Toggle("Invert Y", isOn: $sensor.invertY)
+                }
+                .font(.caption)
+
+                HStack(spacing: 8) {
+                    Button("Calibrate Angle") { sensor.calibrate() }
+                    Spacer()
+                    Button("Defaults") { sensor.resetDefaults() }
+                }
+                .controlSize(.small)
+            } header: {
+                Text("Accelerometer & Motion")
             }
 
             Section("Camera & Motion") {
@@ -480,7 +601,7 @@ struct InspectorView: View {
                     Button("Save Snapshot…") { state.saveSnapshot() }
                         .disabled(state.scene == nil)
                     Spacer()
-                    Button("Reset") {
+                    Button("Reset All") {
                         state.resetCamera()
                         state.resetSettings()
                     }
@@ -503,24 +624,37 @@ struct InspectorView: View {
                         .lineLimit(2)
                 }
             }
-
-            Section("Shortcuts") {
-                LabeledContent("Mode", value: "P")
-                LabeledContent("Drift", value: "Space")
-                LabeledContent("Move", value: "Drag / WASD / Arrows")
-                LabeledContent("Vertical", value: "Q / E")
-                LabeledContent("Zoom", value: "Scroll / Pinch")
-                LabeledContent("Reset View", value: "R")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .background(.regularMaterial)
     }
 
+    private var sensorStatusColor: Color {
+        switch sensor.engineState {
+        case .active: return .green
+        case .resting: return .blue
+        case .occluded: return .orange
+        case .unavailable: return .red
+        case .off: return .secondary
+        }
+    }
+
     private func sliderRow(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, format: String, scale: Float = 1) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(String(format: format, value.wrappedValue * scale))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .font(.callout)
+            Slider(value: value, in: range)
+        }
+    }
+
+    private func sliderRowD(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, format: String, scale: Double = 1) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(title)
@@ -539,6 +673,7 @@ struct InspectorView: View {
 
 struct ContentView: View {
     @ObservedObject var state: SpatialState
+    @ObservedObject var wallpaper: WallpaperHost
     @State private var isDropTargeted = false
 
     var body: some View {
@@ -616,8 +751,8 @@ struct ContentView: View {
         .navigationTitle(state.photoName.isEmpty ? "SpatialPicture" : state.photoName)
         .navigationSubtitle(state.scene == nil ? "Local 3D viewer" : "\(state.imageSizeText) · \(state.splatCountText) splats")
         .inspector(isPresented: $state.showInspector) {
-            InspectorView(state: state)
-                .inspectorColumnWidth(min: 255, ideal: 280, max: 340)
+            InspectorView(state: state, sensor: state.sensor, wallpaper: state.wallpaper)
+                .inspectorColumnWidth(min: 265, ideal: 295, max: 355)
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -637,6 +772,14 @@ struct ContentView: View {
                     Label("Open", systemImage: "photo.badge.plus")
                 }
                 .help("Open a photo (Cmd+O)")
+
+                Button {
+                    state.setAsWallpaper()
+                } label: {
+                    Label(wallpaper.isActive ? "Update Wallpaper" : "Set Wallpaper", systemImage: "macwindow.on.rectangle")
+                }
+                .disabled(state.scene == nil)
+                .help("Set current 3D view as live accelerometer wallpaper")
 
                 Button {
                     state.autoDrift.toggle()
@@ -690,11 +833,11 @@ struct ContentView: View {
             VStack(spacing: 6) {
                 Text("Open a Photo")
                     .font(.title2.weight(.semibold))
-                Text("Drop any image here or press ⌘O to preview it in 3D as Gaussian splats or a point cloud.")
+                Text("Drop any image here or press ⌘O to preview it in 3D, export snapshots, or set it as a live motion wallpaper.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
+                    .frame(maxWidth: 390)
             }
             HStack(spacing: 10) {
                 Button("Open Photo…") { state.pickPhoto() }
@@ -714,10 +857,20 @@ struct ContentView: View {
     }
 }
 
-// MARK: - App Entry Point
+// MARK: - App Delegate & Entry Point
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var shouldKeepAlive: (() -> Bool)?
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return !(shouldKeepAlive?() ?? false)
+    }
+}
 
 @main
 struct SpatialPictureApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var state = SpatialState()
 
     init() {
@@ -728,27 +881,31 @@ struct SpatialPictureApp: App {
             var outURL: URL?
             var mode: SpatialRenderMode = .splats
             var colorMode: SpatialPointColorMode = .trueColor
+            var testClone = false
             for arg in remaining {
                 if arg == "--points" {
                     mode = .pointCloud
                 } else if arg == "--depth-points" {
                     mode = .pointCloud
                     colorMode = .depth
+                } else if arg == "--test-clone" {
+                    testClone = true
                 } else if !arg.hasPrefix("-") {
                     outURL = URL(fileURLWithPath: arg)
                 }
             }
-            Self.runSmokeTest(url: url, outputURL: outURL, mode: mode, colorMode: colorMode)
+            Self.runSmokeTest(url: url, outputURL: outURL, mode: mode, colorMode: colorMode, testClone: testClone)
             exit(0)
         }
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView(state: state)
-                .frame(minWidth: 820, minHeight: 540)
+            ContentView(state: state, wallpaper: state.wallpaper)
+                .frame(minWidth: 840, minHeight: 560)
                 .preferredColorScheme(.dark)
                 .onAppear {
+                    appDelegate.shouldKeepAlive = { state.wallpaper.isActive }
                     NSApp.activate(ignoringOtherApps: true)
                     let args = CommandLine.arguments
                     if args.count >= 2 && !args[1].hasPrefix("-") {
@@ -759,7 +916,7 @@ struct SpatialPictureApp: App {
                     }
                 }
         }
-        .defaultSize(width: 1220, height: 780)
+        .defaultSize(width: 1240, height: 790)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open Photo…") { state.pickPhoto() }
@@ -767,6 +924,14 @@ struct SpatialPictureApp: App {
                 Button("Save Snapshot…") { state.saveSnapshot() }
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(state.scene == nil)
+                Divider()
+                Button(state.wallpaper.isActive ? "Update Wallpaper" : "Set as Wallpaper") {
+                    state.setAsWallpaper()
+                }
+                .disabled(state.scene == nil)
+                if state.wallpaper.isActive {
+                    Button("Stop Wallpaper") { state.stopWallpaper() }
+                }
             }
             CommandMenu("View Options") {
                 Button(state.renderMode == .splats ? "Switch to Point Cloud" : "Switch to Splats") {
@@ -788,15 +953,52 @@ struct SpatialPictureApp: App {
 
                 Divider()
 
+                Button("Calibrate Resting Angle") {
+                    state.sensor.calibrate()
+                }
+
+                Divider()
+
                 Button(state.showInspector ? "Hide Inspector" : "Show Inspector") {
                     state.showInspector.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
             }
         }
+
+        MenuBarExtra(
+            "SpatialPicture",
+            systemImage: "cube.transparent",
+            isInserted: Binding(
+                get: { state.wallpaper.isActive },
+                set: { _ in }
+            )
+        ) {
+            Text(state.wallpaper.summary)
+            Divider()
+            Button(state.wallpaper.isPaused ? "Resume Wallpaper" : "Pause Wallpaper") {
+                state.wallpaper.isPaused.toggle()
+            }
+            Button("Calibrate Resting Angle") {
+                state.sensor.calibrate()
+            }
+            Button("Stop Wallpaper") {
+                state.stopWallpaper()
+            }
+            Divider()
+            Button("Show SpatialPicture") {
+                NSApp.activate(ignoringOtherApps: true)
+                for win in NSApp.windows where !(win.level.rawValue == Int(CGWindowLevelForKey(.desktopWindow))) {
+                    win.makeKeyAndOrderFront(nil)
+                }
+            }
+            Button("Quit") {
+                NSApp.terminate(nil)
+            }
+        }
     }
 
-    private static func runSmokeTest(url: URL, outputURL: URL?, mode: SpatialRenderMode, colorMode: SpatialPointColorMode) {
+    private static func runSmokeTest(url: URL, outputURL: URL?, mode: SpatialRenderMode, colorMode: SpatialPointColorMode, testClone: Bool) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {
             fputs("ERROR: No Metal device\n", stderr)
@@ -804,10 +1006,12 @@ struct SpatialPictureApp: App {
         }
         do {
             let loaded = try SpatialPipeline.generate(from: url, device: device) { _ in }
-            guard let cmd = queue.makeCommandBuffer() else {
+            let targetScene = testClone ? try loaded.scene.clone() : loaded.scene
+            let targetQueue = testClone ? (device.makeCommandQueue() ?? queue) : queue
+            guard let cmd = targetQueue.makeCommandBuffer() else {
                 throw NSError(domain: "Smoke", code: 1)
             }
-            let image = try loaded.scene.encodeFrame(
+            let image = try targetScene.encodeFrame(
                 with: cmd,
                 width: 960,
                 height: 640,
@@ -848,12 +1052,13 @@ struct SpatialPictureApp: App {
                 try data.write(to: out)
             }
             print(String(
-                format: "OK: %@ (%dx%d), %lu splats, mode=%@, inference=%.2fs, frame=%dx%d",
+                format: "OK: %@ (%dx%d), %lu splats, mode=%@, clone=%@, inference=%.2fs, frame=%dx%d",
                 loaded.photoName,
                 Int(loaded.imageSize.width),
                 Int(loaded.imageSize.height),
-                loaded.scene.gaussianCount,
+                targetScene.gaussianCount,
                 mode == .pointCloud ? (colorMode == .depth ? "point-cloud-depth" : "point-cloud") : "splats",
+                testClone ? "yes" : "no",
                 loaded.inferenceSeconds,
                 Int(image.extent.width),
                 Int(image.extent.height)

@@ -38,6 +38,10 @@ typedef NS_ENUM(NSInteger, SpatialPointColorMode) {
 @property(nonatomic, readonly) float travelDepth;
 @property(nonatomic, readonly) float focusDepth;
 
+/// Creates an independent renderer instance sharing the same immutable GPU buffers
+/// (zero extra model inference or buffer copies), safe to use on a second command queue.
+- (nullable instancetype)cloneWithError:(NSError * _Nullable * _Nullable)error;
+
 /// Encodes sorting/splatting or point-cloud rendering into commandBuffer (does not commit).
 - (nullable CIImage *)encodeFrameWithCommandBuffer:(id<MTLCommandBuffer>)commandBuffer
                                              width:(NSUInteger)width
