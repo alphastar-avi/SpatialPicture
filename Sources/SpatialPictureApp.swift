@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import MetalKit
 import CoreImage
+import Combine
 import UniformTypeIdentifiers
 
 // MARK: - View Model
@@ -23,22 +24,26 @@ final class SpatialState: ObservableObject {
     @Published var modelsMessage: String = "Checking macOS spatial models…"
 
     @Published var showInspector = true
-    @Published var renderMode: SpatialRenderMode = .splats
-    @Published var autoDrift = true
-    @Published var fitToWindow = true
-    @Published var depthStrength: Float = 1.0
+    @Published var renderMode: SpatialRenderMode = .splats { didSet { requestPreviewRedraw() } }
+    @Published var autoDrift = true { didSet { updatePreviewLoop() } }
+    @Published var fitToWindow = true { didSet { requestPreviewRedraw() } }
+    @Published var depthStrength: Float = 1.0 { didSet { requestPreviewRedraw() } }
     @Published var driftSpeed: Float = 1.0
-    @Published var zoom: Float = 1.06
+    @Published var zoom: Float = 1.06 { didSet { requestPreviewRedraw() } }
 
     // Point cloud settings
-    @Published var pointSize: Float = 2.5
-    @Published var pointDensity: Float = 0.5
-    @Published var pointMinOpacity: Float = 0.15
-    @Published var pointColorMode: SpatialPointColorMode = .trueColor
+    @Published var pointSize: Float = 2.5 { didSet { requestPreviewRedraw() } }
+    @Published var pointDensity: Float = 0.5 { didSet { requestPreviewRedraw() } }
+    @Published var pointMinOpacity: Float = 0.15 { didSet { requestPreviewRedraw() } }
+    @Published var pointColorMode: SpatialPointColorMode = .trueColor { didSet { requestPreviewRedraw() } }
 
     // Accelerometer / head-tracking preview toggle
     @Published var motionInPreview: Bool = false {
-        didSet { syncMotionDemand() }
+        didSet {
+            syncMotionDemand()
+            updatePreviewLoop()
+            requestPreviewRedraw()
+        }
     }
 
     let sensor = MotionSensor()
@@ -46,16 +51,31 @@ final class SpatialState: ObservableObject {
 
     // Normalized interactive camera offset (X, Y, Z)
     var manualOffset = SIMD3<Float>(0, 0, 0)
+    var isDragging = false { didSet { updatePreviewLoop() } }
+    var isHoldingKeys = false { didSet { updatePreviewLoop() } }
     var pendingSnapshotURL: URL?
+
+    weak var previewView: MTKView?
 
     let device: MTLDevice? = MTLCreateSystemDefaultDevice()
     lazy var commandQueue: MTLCommandQueue? = device?.makeCommandQueue()
     private let worker = DispatchQueue(label: "spatial.picture.worker", qos: .userInitiated)
+    private var cancellables = Set<AnyCancellable>()
 
     init() {
         wallpaper.onDemandChange = { [weak self] in
             self?.syncMotionDemand()
         }
+        sensor.$engineState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.updatePreviewLoop()
+                if self.motionInPreview && self.sensor.isEnabled {
+                    self.requestPreviewRedraw()
+                }
+            }
+            .store(in: &cancellables)
         checkModels()
     }
 
@@ -65,6 +85,28 @@ final class SpatialState: ObservableObject {
             wallpaper: wallpaper.isActive && !wallpaper.isPaused,
             wallpaperOccluded: wallpaper.isOccluded
         )
+    }
+
+    var shouldRunPreviewLoop: Bool {
+        guard scene != nil else { return false }
+        if autoDrift || isDragging || isHoldingKeys { return true }
+        if motionInPreview && sensor.isEnabled && sensor.engineState == .active { return true }
+        return false
+    }
+
+    func updatePreviewLoop() {
+        guard let view = previewView else { return }
+        let run = shouldRunPreviewLoop
+        // Run gently at 30 fps for passive auto-drift; full 60 fps during active interaction.
+        view.preferredFramesPerSecond = (isDragging || isHoldingKeys || (motionInPreview && sensor.engineState == .active)) ? 60 : 30
+        view.isPaused = !run
+    }
+
+    func requestPreviewRedraw() {
+        guard let view = previewView else { return }
+        if view.isPaused {
+            view.setNeedsDisplay(view.bounds)
+        }
     }
 
     func checkModels() {
@@ -87,12 +129,14 @@ final class SpatialState: ObservableObject {
     func resetCamera() {
         manualOffset = .zero
         zoom = 1.06
+        requestPreviewRedraw()
     }
 
     func applyCameraPreset(x: Float, y: Float, z: Float, zoom: Float = 1.06) {
         autoDrift = false
         manualOffset = SIMD3<Float>(x, y, z)
         self.zoom = zoom
+        requestPreviewRedraw()
     }
 
     func resetSettings() {
@@ -104,6 +148,7 @@ final class SpatialState: ObservableObject {
         pointDensity = 0.5
         pointMinOpacity = 0.15
         pointColorMode = .trueColor
+        requestPreviewRedraw()
     }
 
     func toggleRenderMode() {
@@ -126,7 +171,11 @@ final class SpatialState: ObservableObject {
         )
         do {
             try wallpaper.activate(sourceScene: scene, device: device, snapshot: snap, sensor: sensor)
-            showToast("Wallpaper set: \(snap.modeLabel)")
+            if sensor.isEnabled {
+                showToast("Wallpaper set: \(snap.modeLabel)")
+            } else {
+                showToast("Wallpaper set (static — motion is off)")
+            }
         } catch {
             reportError(title: "Wallpaper Failed", message: error.localizedDescription)
         }
@@ -158,6 +207,7 @@ final class SpatialState: ObservableObject {
         panel.allowedContentTypes = [.png]
         guard panel.runModal() == .OK, let outURL = panel.url else { return }
         pendingSnapshotURL = outURL
+        requestPreviewRedraw()
     }
 
     func showToast(_ message: String) {
@@ -202,6 +252,8 @@ final class SpatialState: ObservableObject {
                     self.modelsMessage = "SpatialPhotosRelive ready (read-only)"
                     self.resetCamera()
                     self.syncMotionDemand()
+                    self.updatePreviewLoop()
+                    self.requestPreviewRedraw()
                     self.isLoading = false
                     self.status = ""
                 }
@@ -228,6 +280,7 @@ final class InteractiveMTKView: MTKView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         lastDrag = convert(event.locationInWindow, from: nil)
+        state?.isDragging = true
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -238,10 +291,12 @@ final class InteractiveMTKView: MTKView {
         state.manualOffset.x = clamp(state.manualOffset.x - dx * 2.8, -1.2, 1.2)
         state.manualOffset.y = clamp(state.manualOffset.y + dy * 2.8, -1.2, 1.2)
         lastDrag = pt
+        state.requestPreviewRedraw()
     }
 
     override func mouseUp(with event: NSEvent) {
         lastDrag = nil
+        state?.isDragging = false
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -269,6 +324,7 @@ final class InteractiveMTKView: MTKView {
         switch event.keyCode {
         case 0, 1, 2, 12, 13, 14, 123, 124, 125, 126:
             heldKeys.insert(event.keyCode)
+            state?.isHoldingKeys = true
         default:
             super.keyDown(with: event)
         }
@@ -276,17 +332,20 @@ final class InteractiveMTKView: MTKView {
 
     override func keyUp(with event: NSEvent) {
         heldKeys.remove(event.keyCode)
+        if heldKeys.isEmpty {
+            state?.isHoldingKeys = false
+        }
     }
 
     func stepKeyboard(dt: Float) {
         guard let state, !heldKeys.isEmpty else { return }
         let speed: Float = 1.1 * dt
-        if heldKeys.contains(0) || heldKeys.contains(123) { state.manualOffset.x = clamp(state.manualOffset.x - speed, -1.2, 1.2) } // A / Left
-        if heldKeys.contains(2) || heldKeys.contains(124) { state.manualOffset.x = clamp(state.manualOffset.x + speed, -1.2, 1.2) } // D / Right
-        if heldKeys.contains(13) || heldKeys.contains(126) { state.manualOffset.z = clamp(state.manualOffset.z + speed, -1.2, 1.2) } // W / Up
-        if heldKeys.contains(1) || heldKeys.contains(125) { state.manualOffset.z = clamp(state.manualOffset.z - speed, -1.2, 1.2) } // S / Down
-        if heldKeys.contains(12) { state.manualOffset.y = clamp(state.manualOffset.y - speed, -1.2, 1.2) } // Q
-        if heldKeys.contains(14) { state.manualOffset.y = clamp(state.manualOffset.y + speed, -1.2, 1.2) } // E
+        if heldKeys.contains(0) || heldKeys.contains(123) { state.manualOffset.x = clamp(state.manualOffset.x - speed, -1.2, 1.2) }
+        if heldKeys.contains(2) || heldKeys.contains(124) { state.manualOffset.x = clamp(state.manualOffset.x + speed, -1.2, 1.2) }
+        if heldKeys.contains(13) || heldKeys.contains(126) { state.manualOffset.z = clamp(state.manualOffset.z + speed, -1.2, 1.2) }
+        if heldKeys.contains(1) || heldKeys.contains(125) { state.manualOffset.z = clamp(state.manualOffset.z - speed, -1.2, 1.2) }
+        if heldKeys.contains(12) { state.manualOffset.y = clamp(state.manualOffset.y - speed, -1.2, 1.2) }
+        if heldKeys.contains(14) { state.manualOffset.y = clamp(state.manualOffset.y + speed, -1.2, 1.2) }
     }
 }
 
@@ -303,15 +362,18 @@ struct SpatialMetalView: NSViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = false
         view.clearColor = MTLClearColor(red: 0.01, green: 0.01, blue: 0.015, alpha: 1.0)
-        view.preferredFramesPerSecond = 60
-        view.isPaused = false
-        view.enableSetNeedsDisplay = false
+        view.preferredFramesPerSecond = 30
+        view.enableSetNeedsDisplay = true
+        view.isPaused = !state.shouldRunPreviewLoop
         view.delegate = context.coordinator
+        state.previewView = view
         return view
     }
 
     func updateNSView(_ nsView: InteractiveMTKView, context: Context) {
         nsView.state = state
+        state.previewView = nsView
+        state.updatePreviewLoop()
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -334,7 +396,9 @@ struct SpatialMetalView: NSViewRepresentable {
             }
         }
 
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            state.requestPreviewRedraw()
+        }
 
         func draw(in view: MTKView) {
             guard let mtkView = view as? InteractiveMTKView else { return }
@@ -366,7 +430,7 @@ struct SpatialMetalView: NSViewRepresentable {
             let driftX: Float = state.autoDrift ? sin(driftPhase * 0.65) * 0.48 : 0
             let driftY: Float = state.autoDrift ? sin(driftPhase * 0.42 + 1.1) * 0.22 : 0
             let driftZ: Float = state.autoDrift ? cos(driftPhase * 0.50) * 0.12 : 0
-            let motion = state.motionInPreview ? state.sensor.offset : .zero
+            let motion = (state.motionInPreview && state.sensor.isEnabled) ? state.sensor.offset : .zero
             let s = state.depthStrength
 
             do {
@@ -458,7 +522,37 @@ struct SpatialMetalView: NSViewRepresentable {
     }
 }
 
-// MARK: - Native Apple Inspector
+// MARK: - Smooth Opaque Native Inspector
+
+struct InspectorCard<Content: View>: View {
+    let title: String
+    var footer: String? = nil
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: 10) {
+                content
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.06)))
+
+            if let footer {
+                Text(footer)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 4)
+            }
+        }
+    }
+}
 
 struct InspectorView: View {
     @ObservedObject var state: SpatialState
@@ -466,124 +560,153 @@ struct InspectorView: View {
     @ObservedObject var wallpaper: WallpaperHost
 
     var body: some View {
-        Form {
-            Section("View") {
-                Picker("Mode", selection: $state.renderMode) {
-                    Text("Splats").tag(SpatialRenderMode.splats)
-                    Text("Point Cloud").tag(SpatialRenderMode.pointCloud)
-                }
-                .pickerStyle(.segmented)
-
-                Picker("Framing", selection: $state.fitToWindow) {
-                    Text("Fit").tag(true)
-                    Text("Fill").tag(false)
-                }
-                .pickerStyle(.segmented)
-            }
-
-            Section {
-                Picker("Color", selection: $state.pointColorMode) {
-                    Text("True Color").tag(SpatialPointColorMode.trueColor)
-                    Text("Depth Map").tag(SpatialPointColorMode.depth)
-                }
-                .pickerStyle(.segmented)
-
-                sliderRow("Point Size", value: $state.pointSize, range: 1...8, format: "%.1f px")
-                sliderRow("Density", value: $state.pointDensity, range: 0.05...1.0, format: "%.0f%%", scale: 100)
-                sliderRow("Opacity Cutoff", value: $state.pointMinOpacity, range: 0...0.9, format: "%.2f")
-
-                if state.renderMode == .splats {
-                    Button("Switch to Point Cloud") {
-                        state.renderMode = .pointCloud
+        // Solid opaque background avoids expensive live backdrop-blur over the 3D Metal canvas,
+        // keeping inertial trackpad scrolling silky smooth.
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 14) {
+                InspectorCard(title: "VIEW") {
+                    Picker("Mode", selection: $state.renderMode) {
+                        Text("Splats").tag(SpatialRenderMode.splats)
+                        Text("Point Cloud").tag(SpatialRenderMode.pointCloud)
                     }
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    Picker("Framing", selection: $state.fitToWindow) {
+                        Text("Fit").tag(true)
+                        Text("Fill").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
-            } header: {
-                Text("Point Cloud")
-            }
 
-            Section {
-                LabeledContent("Status", value: wallpaper.summary)
-                    .font(.caption)
+                InspectorCard(title: "POINT CLOUD") {
+                    Picker("Color", selection: $state.pointColorMode) {
+                        Text("True Color").tag(SpatialPointColorMode.trueColor)
+                        Text("Depth Map").tag(SpatialPointColorMode.depth)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
 
-                Button {
-                    state.setAsWallpaper()
-                } label: {
-                    Label(wallpaper.isActive ? "Update Wallpaper" : "Set as Wallpaper", systemImage: "macwindow.on.rectangle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .disabled(state.scene == nil)
+                    sliderRow("Point Size", value: $state.pointSize, range: 1...8, format: "%.1f px")
+                    sliderRow("Density", value: $state.pointDensity, range: 0.05...1.0, format: "%.0f%%", scale: 100)
+                    sliderRow("Opacity Cutoff", value: $state.pointMinOpacity, range: 0...0.9, format: "%.2f")
 
-                if wallpaper.isActive {
-                    HStack(spacing: 8) {
-                        Button(wallpaper.isPaused ? "Resume" : "Pause") {
-                            wallpaper.isPaused.toggle()
+                    if state.renderMode == .splats {
+                        Button("Switch to Point Cloud") {
+                            state.renderMode = .pointCloud
                         }
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }
+
+                InspectorCard(
+                    title: "DESKTOP WALLPAPER",
+                    footer: "Captures current mode (Splats, Point Cloud, or Depth Map). Pauses when covered or resting."
+                ) {
+                    HStack {
+                        Text("Status").font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button("Stop Wallpaper", role: .destructive) {
-                            state.stopWallpaper()
-                        }
+                        Text(wallpaper.summary)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    .controlSize(.small)
-                }
-            } header: {
-                Text("Desktop Wallpaper")
-            } footer: {
-                Text("Uses the current view (Splats, Point Cloud, or Depth Map). Pauses automatically when covered or resting.")
-            }
 
-            Section {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(sensorStatusColor)
-                        .frame(width: 7, height: 7)
-                    Text(sensor.engineState.label)
+                    Button {
+                        state.setAsWallpaper()
+                    } label: {
+                        Label(wallpaper.isActive ? "Update Wallpaper" : "Set as Wallpaper", systemImage: "macwindow.on.rectangle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.scene == nil)
+
+                    if wallpaper.isActive {
+                        HStack(spacing: 8) {
+                            Button(wallpaper.isPaused ? "Resume" : "Pause") {
+                                wallpaper.isPaused.toggle()
+                            }
+                            Spacer()
+                            Button("Stop", role: .destructive) {
+                                state.stopWallpaper()
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                InspectorCard(
+                    title: "ACCELEROMETER & MOTION",
+                    footer: "Recommended: 30 Hz, 55–70% smoothing, 250–600 deadzone. The sensor itself uses under 1% CPU."
+                ) {
+                    HStack {
+                        Toggle("Enable Motion", isOn: $sensor.isEnabled)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .onChange(of: sensor.isEnabled) { _, _ in
+                                state.syncMotionDemand()
+                                state.updatePreviewLoop()
+                                state.requestPreviewRedraw()
+                            }
+                        Spacer()
+                    }
+
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(sensorStatusColor)
+                            .frame(width: 7, height: 7)
+                        Text(sensor.engineState.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+
+                    if sensor.isEnabled {
+                        Divider()
+
+                        Picker("Source", selection: $sensor.motionSource) {
+                            Text("Mac").tag(MotionSource.mac)
+                            Text("AirPods").tag(MotionSource.airpods)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+
+                        Toggle("Use in Preview", isOn: $state.motionInPreview)
+                            .font(.callout)
+
+                        sliderRowD("Sensitivity", value: $sensor.sensitivity, range: 0.1...2.5, format: "%.2f×")
+                        sliderRowD("Smoothing", value: $sensor.userSmoothing, range: 0.0...1.0, format: "%.0f%%", scale: 100)
+                        sliderRowD("Deadzone", value: $sensor.idleDeadzone, range: 50...16000, format: "%.0f")
+                        sliderRowD("Sample Rate", value: $sensor.samplingRate, range: 5...100, format: "%.0f Hz")
+
+                        HStack {
+                            Toggle("Invert X", isOn: $sensor.invertX)
+                            Spacer()
+                            Toggle("Invert Y", isOn: $sensor.invertY)
+                        }
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
+
+                        HStack(spacing: 8) {
+                            Button("Calibrate Angle") { sensor.calibrate() }
+                            Spacer()
+                            Button("Defaults") { sensor.resetDefaults() }
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
-                Picker("Source", selection: $sensor.motionSource) {
-                    Text("Mac").tag(MotionSource.mac)
-                    Text("AirPods").tag(MotionSource.airpods)
-                }
-                .pickerStyle(.segmented)
+                InspectorCard(
+                    title: "CAMERA & MOTION",
+                    footer: "Turn off Auto-Drift for 0% GPU while resting."
+                ) {
+                    Toggle("Auto-Drift", isOn: $state.autoDrift)
+                        .font(.callout)
+                    sliderRow("Depth Strength", value: $state.depthStrength, range: 0...2.5, format: "%.1f×")
+                    sliderRow("Drift Speed", value: $state.driftSpeed, range: 0.2...2.0, format: "%.1f×")
+                    sliderRow("Zoom", value: $state.zoom, range: 0.75...2.8, format: "%.2f×")
 
-                Toggle("Use in Preview", isOn: $state.motionInPreview)
-
-                sliderRowD("Sensitivity", value: $sensor.sensitivity, range: 0.1...2.5, format: "%.2f×")
-                sliderRowD("Smoothing", value: $sensor.userSmoothing, range: 0.0...1.0, format: "%.0f%%", scale: 100)
-                sliderRowD("Deadzone", value: $sensor.idleDeadzone, range: 50...16000, format: "%.0f")
-                sliderRowD("Sample Rate", value: $sensor.samplingRate, range: 5...100, format: "%.0f Hz")
-
-                HStack {
-                    Toggle("Invert X", isOn: $sensor.invertX)
-                    Spacer()
-                    Toggle("Invert Y", isOn: $sensor.invertY)
-                }
-                .font(.caption)
-
-                HStack(spacing: 8) {
-                    Button("Calibrate Angle") { sensor.calibrate() }
-                    Spacer()
-                    Button("Defaults") { sensor.resetDefaults() }
-                }
-                .controlSize(.small)
-            } header: {
-                Text("Accelerometer & Motion")
-            }
-
-            Section("Camera & Motion") {
-                Toggle("Auto-Drift", isOn: $state.autoDrift)
-                sliderRow("Depth Strength", value: $state.depthStrength, range: 0...2.5, format: "%.1f×")
-                sliderRow("Drift Speed", value: $state.driftSpeed, range: 0.2...2.0, format: "%.1f×")
-                sliderRow("Zoom", value: $state.zoom, range: 0.75...2.8, format: "%.2f×")
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Presets").font(.caption).foregroundStyle(.secondary)
                     HStack(spacing: 6) {
                         Button("Front") { state.applyCameraPreset(x: 0, y: 0, z: 0) }
                         Button("Left") { state.applyCameraPreset(x: -0.75, y: 0, z: 0) }
@@ -593,41 +716,39 @@ struct InspectorView: View {
                     .controlSize(.small)
                     .buttonStyle(.bordered)
                 }
-                .padding(.vertical, 2)
-            }
 
-            Section("Actions") {
-                HStack(spacing: 8) {
-                    Button("Save Snapshot…") { state.saveSnapshot() }
-                        .disabled(state.scene == nil)
-                    Spacer()
-                    Button("Reset All") {
-                        state.resetCamera()
-                        state.resetSettings()
+                InspectorCard(title: "ACTIONS") {
+                    HStack(spacing: 8) {
+                        Button("Save Snapshot…") { state.saveSnapshot() }
+                            .disabled(state.scene == nil)
+                        Spacer()
+                        Button("Reset All") {
+                            state.resetCamera()
+                            state.resetSettings()
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                InspectorCard(title: "SCENE INFO") {
+                    infoRow("Image", state.imageSizeText)
+                    infoRow("Splats", state.splatCountText)
+                    infoRow("Focal Length", state.focalLengthText)
+                    infoRow("Generation", state.inferenceTimeText)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(state.modelsReady == true ? Color.green : (state.modelsReady == false ? Color.orange : Color.secondary))
+                            .frame(width: 7, height: 7)
+                        Text(state.modelsMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
                 }
-                .controlSize(.small)
             }
-
-            Section("Scene Info") {
-                LabeledContent("Image", value: state.imageSizeText)
-                LabeledContent("Splats", value: state.splatCountText)
-                LabeledContent("Focal Length", value: state.focalLengthText)
-                LabeledContent("Generation", value: state.inferenceTimeText)
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(state.modelsReady == true ? Color.green : (state.modelsReady == false ? Color.orange : Color.secondary))
-                        .frame(width: 7, height: 7)
-                    Text(state.modelsMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            }
+            .padding(12)
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .background(.regularMaterial)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var sensorStatusColor: Color {
@@ -640,30 +761,36 @@ struct InspectorView: View {
         }
     }
 
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).font(.caption.monospacedDigit())
+        }
+    }
+
     private func sliderRow(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, format: String, scale: Float = 1) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(title)
+                Text(title).font(.callout)
                 Spacer()
                 Text(String(format: format, value.wrappedValue * scale))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .monospacedDigit()
             }
-            .font(.callout)
             Slider(value: value, in: range)
         }
     }
 
     private func sliderRowD(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, format: String, scale: Double = 1) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(title)
+                Text(title).font(.callout)
                 Spacer()
                 Text(String(format: format, value.wrappedValue * scale))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .monospacedDigit()
             }
-            .font(.callout)
             Slider(value: value, in: range)
         }
     }
@@ -956,6 +1083,7 @@ struct SpatialPictureApp: App {
                 Button("Calibrate Resting Angle") {
                     state.sensor.calibrate()
                 }
+                .disabled(!state.sensor.isEnabled)
 
                 Divider()
 
@@ -979,9 +1107,13 @@ struct SpatialPictureApp: App {
             Button(state.wallpaper.isPaused ? "Resume Wallpaper" : "Pause Wallpaper") {
                 state.wallpaper.isPaused.toggle()
             }
+            Button(state.sensor.isEnabled ? "Turn Off Motion" : "Turn On Motion") {
+                state.sensor.isEnabled.toggle()
+            }
             Button("Calibrate Resting Angle") {
                 state.sensor.calibrate()
             }
+            .disabled(!state.sensor.isEnabled)
             Button("Stop Wallpaper") {
                 state.stopWallpaper()
             }

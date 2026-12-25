@@ -35,7 +35,7 @@ private final class DesktopWallpaperWindow: NSWindow {
             defer: false
         )
         level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
-        backgroundColor = .black
+        backgroundColor = NSColor(calibratedRed: 0.01, green: 0.01, blue: 0.015, alpha: 1.0)
         ignoresMouseEvents = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         isOpaque = true
@@ -45,24 +45,21 @@ private final class DesktopWallpaperWindow: NSWindow {
 }
 
 /// Renders a cloned SpatialGaussianScene on the macOS desktop layer.
-/// Pauses GPU rendering completely when resting or occluded (0% GPU/CPU at rest).
+/// Uses display-synced 60 fps only while actively moving, and pauses completely at rest.
 @MainActor
 final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
     @Published private(set) var isActive = false
     @Published var isPaused = false {
         didSet {
-            if isPaused {
-                mtkView?.isPaused = true
-                mtkView?.enableSetNeedsDisplay = false
-            } else {
-                mtkView?.enableSetNeedsDisplay = true
-                requestFrame()
-            }
+            updateLoopState()
             onDemandChange?()
         }
     }
     @Published private(set) var isOccluded = false {
-        didSet { onDemandChange?() }
+        didSet {
+            updateLoopState()
+            onDemandChange?()
+        }
     }
     @Published private(set) var summary: String = "Not active"
 
@@ -76,6 +73,8 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
     private var scene: SpatialGaussianScene?
     private var snapshot: WallpaperSnapshot?
     private var motionOffset = SIMD2<Float>(0, 0)
+    private var isSensorActive = false
+    private var forceNextWait = false
     private let inFlight = DispatchSemaphore(value: 2)
     private let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
     private var cancellables = Set<AnyCancellable>()
@@ -95,37 +94,74 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
         self.ciContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
         self.scene = cloned
         self.snapshot = snapshot
-        self.motionOffset = sensor.offset
+        self.motionOffset = sensor.isEnabled ? sensor.offset : .zero
+        self.isSensorActive = (sensor.engineState == .active)
         self.isPaused = false
+        self.isOccluded = false
 
         guard let screen = NSScreen.main ?? NSScreen.screens.first else {
             throw NSError(domain: "SpatialPicture.Wallpaper", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display available."])
         }
 
         let win = DesktopWallpaperWindow(screen: screen)
+        let scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0
         let view = MTKView(frame: CGRect(origin: .zero, size: screen.frame.size), device: device)
+        view.autoresizingMask = [.width, .height]
+        view.wantsLayer = true
+        view.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        view.autoResizeDrawable = true
+        view.drawableSize = CGSize(width: screen.frame.width * scale, height: screen.frame.height * scale)
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = false
         view.clearColor = MTLClearColor(red: 0.01, green: 0.01, blue: 0.015, alpha: 1.0)
         view.preferredFramesPerSecond = 60
-        view.enableSetNeedsDisplay = true
+        view.enableSetNeedsDisplay = false
         view.isPaused = true
         view.delegate = self
         win.contentView = view
+        win.setFrame(screen.frame, display: true)
         win.orderBack(nil)
+        win.displayIfNeeded()
 
         self.window = win
         self.mtkView = view
         self.isActive = true
         self.summary = "\(snapshot.photoName) · \(snapshot.modeLabel)"
-        self.isOccluded = !win.occlusionState.contains(.visible)
+
+        // Draw the first frame synchronously so the desktop shows the 3D scene immediately.
+        self.forceNextWait = true
+        view.draw()
+        self.forceNextWait = false
+
+        // Safety retry on next turn in case WindowServer hadn't finished backing store setup.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isActive else { return }
+            self.renderImmediate()
+        }
 
         sensor.offsetPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] next in
                 guard let self, self.isActive, !self.isPaused, !self.isOccluded else { return }
                 self.motionOffset = next
-                self.requestFrame()
+                if self.mtkView?.isPaused == true {
+                    self.renderImmediate()
+                }
+            }
+            .store(in: &cancellables)
+
+        sensor.$engineState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                guard let self else { return }
+                let moving = (state == .active)
+                if self.isSensorActive != moving {
+                    self.isSensorActive = moving
+                    self.updateLoopState()
+                    if !moving && self.isActive && !self.isPaused && !self.isOccluded {
+                        self.renderImmediate()
+                    }
+                }
             }
             .store(in: &cancellables)
 
@@ -140,7 +176,7 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
                 if self.isOccluded != occluded {
                     self.isOccluded = occluded
                     if !occluded && !self.isPaused {
-                        self.requestFrame()
+                        self.renderImmediate()
                     }
                 }
             }
@@ -154,14 +190,18 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
             MainActor.assumeIsolated {
                 guard let self, let win = self.window, let view = self.mtkView,
                       let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+                let s = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0
                 win.setFrame(screen.frame, display: true)
                 view.frame = CGRect(origin: .zero, size: screen.frame.size)
-                self.requestFrame()
+                view.drawableSize = CGSize(width: screen.frame.width * s, height: screen.frame.height * s)
+                if !self.isPaused && !self.isOccluded {
+                    self.renderImmediate()
+                }
             }
         }
 
         observers = [occObs, screenObs]
-        requestFrame()
+        updateLoopState()
         onDemandChange?()
     }
 
@@ -171,6 +211,7 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
         }
         observers.removeAll()
         cancellables.removeAll()
+        mtkView?.isPaused = true
         mtkView?.delegate = nil
         mtkView = nil
         window?.close()
@@ -179,6 +220,7 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
         snapshot = nil
         queue = nil
         ciContext = nil
+        isSensorActive = false
         isActive = false
         isPaused = false
         isOccluded = false
@@ -186,8 +228,15 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
         onDemandChange?()
     }
 
-    private func requestFrame() {
-        mtkView?.setNeedsDisplay(mtkView?.bounds ?? .zero)
+    private func updateLoopState() {
+        guard let view = mtkView else { return }
+        let shouldRunLive = isActive && !isPaused && !isOccluded && isSensorActive
+        view.isPaused = !shouldRunLive
+    }
+
+    private func renderImmediate() {
+        guard isActive, !isPaused, !isOccluded, let view = mtkView else { return }
+        view.draw()
     }
 
     // MARK: - MTKViewDelegate
@@ -202,19 +251,22 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
 
     private func renderFrame(in view: MTKView) {
         guard let scene, let snapshot, let queue, let ciContext,
-              let drawable = view.currentDrawable,
-              inFlight.wait(timeout: .now()) == .success,
+              let window else { return }
+
+        if view.drawableSize.width < 1 || view.drawableSize.height < 1 {
+            let scale = window.backingScaleFactor > 0 ? window.backingScaleFactor : 2.0
+            view.drawableSize = CGSize(width: window.frame.width * scale, height: window.frame.height * scale)
+        }
+        let w = Int(view.drawableSize.width)
+        let h = Int(view.drawableSize.height)
+        guard w > 0, h > 0, let drawable = view.currentDrawable else { return }
+
+        let timeout: DispatchTime = forceNextWait ? .now() + 2.0 : .now()
+        guard inFlight.wait(timeout: timeout) == .success,
               let cmd = queue.makeCommandBuffer() else {
             return
         }
         cmd.addCompletedHandler { [inFlight] _ in inFlight.signal() }
-
-        let w = Int(view.drawableSize.width)
-        let h = Int(view.drawableSize.height)
-        guard w > 0, h > 0 else {
-            inFlight.signal()
-            return
-        }
 
         let s = snapshot.depthStrength
         let ox = (snapshot.baseOffset.x + motionOffset.x) * s
@@ -248,6 +300,9 @@ final class WallpaperHost: NSObject, ObservableObject, MTKViewDelegate {
             try ciContext.startTask(toRender: image, to: dest)
             cmd.present(drawable)
             cmd.commit()
+            if forceNextWait {
+                cmd.waitUntilCompleted()
+            }
         } catch {
             cmd.commit()
         }

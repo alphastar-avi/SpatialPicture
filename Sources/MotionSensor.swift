@@ -36,6 +36,17 @@ final class MotionSensor: NSObject, ObservableObject, CMHeadphoneMotionManagerDe
     let offsetPublisher = PassthroughSubject<SIMD2<Float>, Never>()
     private(set) var offset = SIMD2<Float>(0, 0)
 
+    /// Master accelerometer / head-tracking enable toggle (persisted).
+    @Published var isEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "motionMasterEnabled") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "motionMasterEnabled")
+    }() {
+        didSet {
+            UserDefaults.standard.set(isEnabled, forKey: "motionMasterEnabled")
+            updateActiveState()
+        }
+    }
+
     @Published var engineState: MotionEngineState = .off
     @Published var isMacSensorAvailable = false
     @Published var isAirPodsAvailable = false
@@ -107,7 +118,7 @@ final class MotionSensor: NSObject, ObservableObject, CMHeadphoneMotionManagerDe
     }
 
     private var wantsTracking: Bool {
-        previewEnabled || (wallpaperEnabled && !wallpaperOccluded)
+        isEnabled && (previewEnabled || (wallpaperEnabled && !wallpaperOccluded))
     }
 
     override init() {
@@ -165,7 +176,9 @@ final class MotionSensor: NSObject, ObservableObject, CMHeadphoneMotionManagerDe
             sampleTimer = nil
             stopAirPods()
             stopHID()
-            if wallpaperEnabled && wallpaperOccluded && !previewEnabled {
+            if !isEnabled {
+                engineState = .off
+            } else if wallpaperEnabled && wallpaperOccluded && !previewEnabled {
                 engineState = .occluded
             } else {
                 engineState = .off
