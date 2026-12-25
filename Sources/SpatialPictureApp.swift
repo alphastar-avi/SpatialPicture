@@ -66,6 +66,9 @@ final class SpatialState: ObservableObject {
         wallpaper.onDemandChange = { [weak self] in
             self?.syncMotionDemand()
         }
+        wallpaper.onError = { [weak self] message in
+            self?.reportError(title: "Wallpaper Render Failed", message: message)
+        }
         sensor.$engineState
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -812,83 +815,101 @@ struct ContentView: View {
     @State private var isDropTargeted = false
 
     var body: some View {
-        ZStack {
-            Color(red: 0.01, green: 0.01, blue: 0.015).ignoresSafeArea()
+        HStack(spacing: 0) {
+            ZStack {
+                Color(red: 0.01, green: 0.01, blue: 0.015)
 
-            if state.scene != nil {
-                SpatialMetalView(state: state)
-                    .ignoresSafeArea()
-            } else if !state.isLoading && state.errorText == nil {
-                emptyState
-            }
-
-            if state.isLoading {
-                VStack(spacing: 12) {
-                    ProgressView().controlSize(.regular)
-                    Text(state.status)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                if state.scene != nil {
+                    SpatialMetalView(state: state)
+                } else if !state.isLoading && state.errorText == nil {
+                    emptyState
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 18)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.08)))
-            }
 
-            if let errorText = state.errorText {
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
-                        .font(.title2)
-                    Text(state.errorTitle)
-                        .font(.headline)
-                    Text(errorText)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                    HStack(spacing: 10) {
-                        Button("Dismiss") { state.errorText = nil }
-                            .buttonStyle(.bordered)
-                        Button("Open Photo…") { state.pickPhoto() }
-                            .buttonStyle(.borderedProminent)
+                if state.isLoading {
+                    VStack(spacing: 12) {
+                        ProgressView().controlSize(.regular)
+                        Text(state.status)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(.white.opacity(0.08))
+                            .allowsHitTesting(false)
+                    )
                 }
-                .padding(24)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.08)))
-            }
 
-            if let toast = state.toast {
-                VStack {
-                    Spacer()
-                    Label(toast, systemImage: "checkmark.circle.fill")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
-                        .padding(.bottom, 18)
+                if let errorText = state.errorText {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.yellow)
+                            .font(.title2)
+                        Text(state.errorTitle)
+                            .font(.headline)
+                        Text(errorText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+                        HStack(spacing: 10) {
+                            Button("Dismiss") { state.errorText = nil }
+                                .buttonStyle(.bordered)
+                            Button("Open Photo…") { state.pickPhoto() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(24)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.white.opacity(0.08))
+                            .allowsHitTesting(false)
+                    )
                 }
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
 
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 3)
-                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .padding(10)
+                if let toast = state.toast {
+                    VStack {
+                        Spacer()
+                        Label(toast, systemImage: "checkmark.circle.fill")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(.white.opacity(0.08))
+                                    .allowsHitTesting(false)
+                            )
+                            .padding(.bottom, 18)
+                    }
                     .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 3)
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            if state.showInspector {
+                Divider()
+                InspectorView(state: state, sensor: state.sensor, wallpaper: state.wallpaper)
+                    .frame(width: 295)
+                    .frame(maxHeight: .infinity)
             }
         }
         .navigationTitle(state.photoName.isEmpty ? "SpatialPicture" : state.photoName)
         .navigationSubtitle(state.scene == nil ? "Local 3D viewer" : "\(state.imageSizeText) · \(state.splatCountText) splats")
-        .inspector(isPresented: $state.showInspector) {
-            InspectorView(state: state, sensor: state.sensor, wallpaper: state.wallpaper)
-                .inspectorColumnWidth(min: 265, ideal: 295, max: 355)
-        }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Render Mode", selection: $state.renderMode) {

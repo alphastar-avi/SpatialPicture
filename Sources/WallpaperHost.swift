@@ -45,10 +45,10 @@ private final class DesktopWallpaperWindow: NSWindow {
     }
 }
 
-/// Renders a cloned SpatialGaussianScene onto a desktop-level NSWindow using
-/// double-buffered, zero-copy IOSurface-backed Metal textures assigned to CALayer.contents.
-/// Avoids CAMetalLayer swapchain black-frame issues behind Finder icons/widgets and uses
-/// 0% GPU/CPU when resting or occluded.
+/// Renders a cloned SpatialGaussianScene onto a desktop-level NSWindow using a
+/// layer-hosted CALayer updated with completed CGImages (rendered via IOSurface-backed
+/// Metal textures). Works reliably on macOS 27 + Stage Manager behind icons and widgets,
+/// and uses 0% GPU/CPU when resting or occluded.
 @MainActor
 final class WallpaperHost: NSObject, ObservableObject {
     @Published private(set) var isActive = false
@@ -66,9 +66,11 @@ final class WallpaperHost: NSObject, ObservableObject {
     @Published private(set) var summary: String = "Not active"
 
     var onDemandChange: (() -> Void)?
+    var onError: ((String) -> Void)?
 
     private var window: DesktopWallpaperWindow?
     private var canvasView: NSView?
+    private var rootLayer: CALayer?
     private var device: MTLDevice?
     private var queue: MTLCommandQueue?
     private var ciContext: CIContext?
@@ -80,6 +82,7 @@ final class WallpaperHost: NSObject, ObservableObject {
     private var textures: [MTLTexture] = []
     private var pixelWidth = 0
     private var pixelHeight = 0
+    private var bytesPerRow = 0
     private var slotIndex = 0
     private var isRendering = false
     private var needsAnotherRender = false
@@ -92,8 +95,6 @@ final class WallpaperHost: NSObject, ObservableObject {
                   device: MTLDevice,
                   snapshot: WallpaperSnapshot,
                   sensor: MotionSensor) throws {
-        // Clone shares the exact packed Metal buffers (zero extra inference or VRAM copies)
-        // while keeping an independent queue, sorter, and renderer for the desktop window.
         let cloned = try sourceScene.clone()
         stop()
 
@@ -110,19 +111,29 @@ final class WallpaperHost: NSObject, ObservableObject {
             throw NSError(domain: "SpatialPicture.Wallpaper", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display available."])
         }
 
+        let backing = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0
         let win = DesktopWallpaperWindow(screen: screen)
         let host = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
         host.autoresizingMask = [.width, .height]
+
+        // Layer-hosted CALayer (assign layer BEFORE wantsLayer = true) so AppKit
+        // never overwrites or clears layer.contents during layout/display passes.
+        let layer = CALayer()
+        layer.frame = CGRect(origin: .zero, size: screen.frame.size)
+        layer.backgroundColor = CGColor(red: 0.01, green: 0.01, blue: 0.015, alpha: 1.0)
+        layer.contentsGravity = snapshot.fitToWindow ? .resizeAspect : .resizeAspectFill
+        layer.contentsScale = backing
+        layer.isOpaque = true
+        host.layer = layer
         host.wantsLayer = true
-        host.layer?.backgroundColor = CGColor(red: 0.01, green: 0.01, blue: 0.015, alpha: 1.0)
-        host.layer?.contentsGravity = .resizeAspectFill
-        host.layer?.isOpaque = true
+
         win.contentView = host
         win.setFrame(screen.frame, display: true)
         win.orderBack(nil)
 
         self.window = win
         self.canvasView = host
+        self.rootLayer = layer
         self.isActive = true
         self.summary = "\(snapshot.photoName) · \(snapshot.modeLabel)"
 
@@ -162,10 +173,16 @@ final class WallpaperHost: NSObject, ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let win = self.window, let host = self.canvasView,
-                      let snap = self.snapshot,
+                      let layer = self.rootLayer, let snap = self.snapshot,
                       let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+                let scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0
                 win.setFrame(screen.frame, display: true)
                 host.frame = CGRect(origin: .zero, size: screen.frame.size)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.frame = host.bounds
+                layer.contentsScale = scale
+                CATransaction.commit()
                 try? self.ensureSurfaces(for: screen, snapshot: snap)
                 if !self.isPaused && !self.isOccluded {
                     self.scheduleRender()
@@ -183,7 +200,8 @@ final class WallpaperHost: NSObject, ObservableObject {
         }
         observers.removeAll()
         cancellables.removeAll()
-        canvasView?.layer?.contents = nil
+        rootLayer?.contents = nil
+        rootLayer = nil
         canvasView = nil
         window?.close()
         window = nil
@@ -191,6 +209,7 @@ final class WallpaperHost: NSObject, ObservableObject {
         textures.removeAll()
         pixelWidth = 0
         pixelHeight = 0
+        bytesPerRow = 0
         scene = nil
         snapshot = nil
         queue = nil
@@ -206,8 +225,7 @@ final class WallpaperHost: NSObject, ObservableObject {
 
     private func ensureSurfaces(for screen: NSScreen, snapshot: WallpaperSnapshot) throws {
         guard let device else { return }
-        // Splats sort/rasterize ~1.18M Gaussians; rendering at 1x points keeps wallpaper smooth
-        // and responsive while Point Cloud (no sorting) can afford sharper 1.5x–2x Retina scale.
+        // Splats sort/rasterize ~1.18M Gaussians; 1x points keeps tilt smooth on base Apple Silicon.
         let backing = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0
         let scale: CGFloat = (snapshot.renderMode == .pointCloud) ? min(backing, 2.0) : 1.0
         let w = max(1, Int((screen.frame.width * scale).rounded()))
@@ -218,13 +236,13 @@ final class WallpaperHost: NSObject, ObservableObject {
 
         var newSurfaces: [IOSurface] = []
         var newTextures: [MTLTexture] = []
-        let bytesPerRow = ((w * 4) + 63) & ~63
+        let bpr = ((w * 4) + 63) & ~63
         let props: [IOSurfacePropertyKey: Any] = [
             .width: w,
             .height: h,
             .bytesPerElement: 4,
-            .bytesPerRow: bytesPerRow,
-            .allocSize: bytesPerRow * h,
+            .bytesPerRow: bpr,
+            .allocSize: bpr * h,
             .pixelFormat: kCVPixelFormatType_32BGRA
         ]
         let texDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -239,7 +257,7 @@ final class WallpaperHost: NSObject, ObservableObject {
         for _ in 0..<2 {
             guard let surface = IOSurface(properties: props),
                   let tex = device.makeTexture(descriptor: texDesc, iosurface: surface, plane: 0) else {
-                throw NSError(domain: "SpatialPicture.Wallpaper", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not allocate IOSurface wallpaper buffer."])
+                throw NSError(domain: "SpatialPicture.Wallpaper", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not allocate wallpaper buffer."])
             }
             newSurfaces.append(surface)
             newTextures.append(tex)
@@ -248,6 +266,7 @@ final class WallpaperHost: NSObject, ObservableObject {
         textures = newTextures
         pixelWidth = w
         pixelHeight = h
+        bytesPerRow = bpr
         slotIndex = 0
     }
 
@@ -270,6 +289,7 @@ final class WallpaperHost: NSObject, ObservableObject {
         let tex = textures[slot]
         let w = pixelWidth
         let h = pixelHeight
+        let bpr = bytesPerRow
 
         guard let cmd = queue.makeCommandBuffer() else { return }
         isRendering = true
@@ -295,7 +315,6 @@ final class WallpaperHost: NSObject, ObservableObject {
                 pointMinOpacity: snapshot.pointMinOpacity,
                 pointColorMode: snapshot.pointColorMode
             )
-            // Keep image right-side up when CoreAnimation presents the IOSurface directly.
             let dest = CIRenderDestination(
                 width: w,
                 height: h,
@@ -311,15 +330,32 @@ final class WallpaperHost: NSObject, ObservableObject {
                 cmd.waitUntilCompleted()
                 isRendering = false
                 if cmd.status == .completed {
-                    applySurface(surface)
+                    if let cg = makeCGImage(from: surface, width: w, height: h, bytesPerRow: bpr) {
+                        applyImage(cg)
+                    } else {
+                        onError?("Could not build wallpaper bitmap.")
+                    }
+                } else {
+                    onError?(cmd.error?.localizedDescription ?? "Metal render failed (status \(cmd.status.rawValue)).")
                 }
             } else {
+                let srgbSpace = srgb
+                nonisolated(unsafe) let surf = surface
                 cmd.addCompletedHandler { [weak self] completed in
+                    let cg: CGImage?
+                    if completed.status == .completed {
+                        cg = Self.buildCGImage(from: surf, width: w, height: h, bytesPerRow: bpr, colorSpace: srgbSpace)
+                    } else {
+                        cg = nil
+                    }
+                    let errMsg = completed.error?.localizedDescription
                     DispatchQueue.main.async {
                         guard let self else { return }
                         self.isRendering = false
-                        if completed.status == .completed && self.isActive {
-                            self.applySurface(surface)
+                        if let cg, self.isActive {
+                            self.applyImage(cg)
+                        } else if let errMsg, self.isActive {
+                            self.onError?(errMsg)
                         }
                         if self.needsAnotherRender && self.isActive && !self.isPaused && !self.isOccluded {
                             self.needsAnotherRender = false
@@ -332,14 +368,40 @@ final class WallpaperHost: NSObject, ObservableObject {
         } catch {
             isRendering = false
             cmd.commit()
+            onError?(error.localizedDescription)
         }
     }
 
-    private func applySurface(_ surface: IOSurface) {
-        guard let layer = canvasView?.layer else { return }
+    private func makeCGImage(from surface: IOSurface, width: Int, height: Int, bytesPerRow: Int) -> CGImage? {
+        Self.buildCGImage(from: surface, width: width, height: height, bytesPerRow: bytesPerRow, colorSpace: srgb)
+    }
+
+    private nonisolated static func buildCGImage(from surface: IOSurface, width: Int, height: Int, bytesPerRow: Int, colorSpace: CGColorSpace) -> CGImage? {
+        IOSurfaceLock(surface, .readOnly, nil)
+        let data = Data(bytes: IOSurfaceGetBaseAddress(surface), count: bytesPerRow * height)
+        IOSurfaceUnlock(surface, .readOnly, nil)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    private func applyImage(_ image: CGImage) {
+        guard let layer = rootLayer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.contents = surface
+        layer.contents = image
         CATransaction.commit()
     }
 }
