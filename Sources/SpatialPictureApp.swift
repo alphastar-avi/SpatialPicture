@@ -9,17 +9,24 @@ import UniformTypeIdentifiers
 @MainActor
 final class SpatialState: ObservableObject {
     @Published var scene: SpatialGaussianScene?
-    @Published var status: String = "Drop any photo here or press Cmd+O"
+    @Published var status: String = ""
     @Published var isLoading = false
     @Published var errorText: String?
     @Published var photoName: String = ""
-    @Published var infoLine: String = ""
+    @Published var imageSizeText: String = "—"
+    @Published var splatCountText: String = "—"
+    @Published var focalLengthText: String = "—"
+    @Published var inferenceTimeText: String = "—"
+    @Published var modelsReady: Bool? = nil
+    @Published var modelsMessage: String = "Checking macOS spatial models…"
 
+    @Published var showInspector = true
     @Published var renderMode: SpatialRenderMode = .splats
     @Published var autoDrift = true
     @Published var fitToWindow = true
     @Published var depthStrength: Float = 1.0
     @Published var driftSpeed: Float = 1.0
+    @Published var zoom: Float = 1.06
 
     // Point cloud settings
     @Published var pointSize: Float = 2.5
@@ -27,16 +34,42 @@ final class SpatialState: ObservableObject {
     @Published var pointMinOpacity: Float = 0.15
     @Published var pointColorMode: SpatialPointColorMode = .trueColor
 
-    // Normalized interactive camera state
+    // Normalized interactive camera offset (X, Y, Z)
     var manualOffset = SIMD3<Float>(0, 0, 0)
-    var zoom: Float = 1.06
 
     let device: MTLDevice? = MTLCreateSystemDefaultDevice()
     private let worker = DispatchQueue(label: "spatial.picture.worker", qos: .userInitiated)
 
+    init() {
+        checkModels()
+    }
+
+    func checkModels() {
+        worker.async {
+            do {
+                _ = try SpatialPipeline.locateModels()
+                DispatchQueue.main.async {
+                    self.modelsReady = true
+                    self.modelsMessage = "SpatialPhotosRelive ready (read-only)"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.modelsReady = false
+                    self.modelsMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
     func resetCamera() {
         manualOffset = .zero
         zoom = 1.06
+    }
+
+    func applyCameraPreset(x: Float, y: Float, z: Float, zoom: Float = 1.06) {
+        autoDrift = false
+        manualOffset = SIMD3<Float>(x, y, z)
+        self.zoom = zoom
     }
 
     func resetSettings() {
@@ -56,6 +89,7 @@ final class SpatialState: ObservableObject {
 
     func pickPhoto() {
         let panel = NSOpenPanel()
+        panel.title = "Open Photo"
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
@@ -64,11 +98,88 @@ final class SpatialState: ObservableObject {
         }
     }
 
+    func saveSnapshot() {
+        guard let scene, let device, let queue = device.makeCommandQueue() else { return }
+        let baseName = photoName.isEmpty ? "SpatialPicture" : (photoName as NSString).deletingPathExtension
+        let suffix = renderMode == .pointCloud ? (pointColorMode == .depth ? "depth-points" : "points") : "splats"
+        let panel = NSSavePanel()
+        panel.title = "Save Snapshot"
+        panel.nameFieldStringValue = "\(baseName)-\(suffix).png"
+        panel.allowedContentTypes = [.png]
+        guard panel.runModal() == .OK, let outURL = panel.url else { return }
+
+        let w = max(Int(scene.sourceSize.width), 1)
+        let h = max(Int(scene.sourceSize.height), 1)
+        let scale = min(1.0, 2048.0 / Double(max(w, h)))
+        let outW = max(1, Int((Double(w) * scale).rounded()))
+        let outH = max(1, Int((Double(h) * scale).rounded()))
+
+        let offset = manualOffset * depthStrength
+        let zoomVal = zoom
+        let fitVal = fitToWindow
+        let modeVal = renderMode
+        let pSize = pointSize
+        let pDensity = pointDensity
+        let pOpacity = pointMinOpacity
+        let pColor = pointColorMode
+
+        nonisolated(unsafe) let mtlDevice = device
+        nonisolated(unsafe) let mtlQueue = queue
+        nonisolated(unsafe) let activeScene = scene
+
+        worker.async {
+            do {
+                guard let cmd = mtlQueue.makeCommandBuffer() else {
+                    throw NSError(domain: "SpatialPicture", code: 20, userInfo: [NSLocalizedDescriptionKey: "Could not create Metal command buffer."])
+                }
+                let image = try activeScene.encodeFrame(
+                    with: cmd,
+                    width: UInt(outW),
+                    height: UInt(outH),
+                    fit: fitVal,
+                    offsetX: offset.x,
+                    offsetY: offset.y,
+                    offsetZ: offset.z,
+                    zoom: zoomVal,
+                    mode: modeVal,
+                    pointSize: pSize,
+                    pointDensity: pDensity,
+                    pointMinOpacity: pOpacity,
+                    pointColorMode: pColor
+                )
+                let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
+                texDesc.usage = [.renderTarget, .shaderRead]
+                texDesc.storageMode = .shared
+                guard let tex = mtlDevice.makeTexture(descriptor: texDesc),
+                      let srgb = CGColorSpace(name: CGColorSpace.sRGB) else {
+                    throw NSError(domain: "SpatialPicture", code: 21, userInfo: [NSLocalizedDescriptionKey: "Could not allocate export texture."])
+                }
+                let ctx = CIContext(mtlDevice: mtlDevice, options: [.cacheIntermediates: false])
+                let dest = CIRenderDestination(width: outW, height: outH, pixelFormat: .bgra8Unorm, commandBuffer: cmd, mtlTextureProvider: { tex })
+                dest.colorSpace = srgb
+                try ctx.startTask(toRender: image, to: dest)
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                if let err = cmd.error { throw err }
+                guard let ciOut = CIImage(mtlTexture: tex, options: [.colorSpace: srgb])?
+                    .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: CGFloat(-outH))),
+                      let png = ctx.pngRepresentation(of: ciOut, format: .RGBA8, colorSpace: srgb) else {
+                    throw NSError(domain: "SpatialPicture", code: 22, userInfo: [NSLocalizedDescriptionKey: "Could not encode PNG snapshot."])
+                }
+                try png.write(to: outURL, options: .atomic)
+            } catch {
+                DispatchQueue.main.async {
+                    self.errorText = "Snapshot failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
     func load(url: URL) {
         guard !isLoading, let device else { return }
         isLoading = true
         errorText = nil
-        status = "Starting…"
+        status = "Opening \(url.lastPathComponent)…"
         let accessing = url.startAccessingSecurityScopedResource()
         nonisolated(unsafe) let mtlDevice = device
         worker.async {
@@ -78,17 +189,18 @@ final class SpatialState: ObservableObject {
                     DispatchQueue.main.async { self.status = msg }
                 }
                 let formattedCount = NumberFormatter.localizedString(from: NSNumber(value: loaded.scene.gaussianCount), number: .decimal)
-                let info = String(
-                    format: "%dx%d  ·  %@ splats  ·  %.2fs",
-                    Int(loaded.imageSize.width),
-                    Int(loaded.imageSize.height),
-                    formattedCount,
-                    loaded.inferenceSeconds
-                )
+                let sizeText = "\(Int(loaded.imageSize.width)) × \(Int(loaded.imageSize.height))"
+                let focalText = String(format: "%.1f px", loaded.focalLengthPx)
+                let timeText = String(format: "%.2f s", loaded.inferenceSeconds)
                 DispatchQueue.main.async {
                     self.scene = loaded.scene
                     self.photoName = loaded.photoName
-                    self.infoLine = info
+                    self.imageSizeText = sizeText
+                    self.splatCountText = formattedCount
+                    self.focalLengthText = focalText
+                    self.inferenceTimeText = timeText
+                    self.modelsReady = true
+                    self.modelsMessage = "SpatialPhotosRelive ready (read-only)"
                     self.resetCamera()
                     self.isLoading = false
                     self.status = ""
@@ -113,11 +225,6 @@ final class InteractiveMTKView: MTKView {
 
     override var acceptsFirstResponder: Bool { true }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        window?.makeFirstResponder(self)
-    }
-
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         lastDrag = convert(event.locationInWindow, from: nil)
@@ -140,22 +247,30 @@ final class InteractiveMTKView: MTKView {
     override func scrollWheel(with event: NSEvent) {
         guard let state else { return }
         let delta = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.004 : 0.05)
-        state.zoom = clamp(state.zoom + delta, 0.75, 2.8)
+        let updated = clamp(state.zoom + delta, 0.75, 2.8)
+        if abs(updated - state.zoom) > 0.001 {
+            state.zoom = updated
+        }
     }
 
     override func magnify(with event: NSEvent) {
         guard let state else { return }
-        state.zoom = clamp(state.zoom * (1.0 + Float(event.magnification)), 0.75, 2.8)
+        let updated = clamp(state.zoom * (1.0 + Float(event.magnification)), 0.75, 2.8)
+        if abs(updated - state.zoom) > 0.001 {
+            state.zoom = updated
+        }
     }
 
     override func keyDown(with event: NSEvent) {
-        heldKeys.insert(event.keyCode)
-        if event.keyCode == 15 { // R
-            state?.resetCamera()
-        } else if event.keyCode == 49 { // Space
-            state?.autoDrift.toggle()
-        } else if event.keyCode == 35 { // P
-            state?.toggleRenderMode()
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 0, 1, 2, 12, 13, 14, 123, 124, 125, 126:
+            heldKeys.insert(event.keyCode)
+        default:
+            super.keyDown(with: event)
         }
     }
 
@@ -227,7 +342,7 @@ struct SpatialMetalView: NSViewRepresentable {
             let dt = Float(min(now - lastFrameTime, 0.05))
             lastFrameTime = now
             mtkView.stepKeyboard(dt: dt)
-            if state.autoDrift {
+            if state.autoDrift && state.scene != nil {
                 driftPhase += dt * state.driftSpeed
             }
 
@@ -287,94 +402,136 @@ struct SpatialMetalView: NSViewRepresentable {
     }
 }
 
-// MARK: - Minimal SwiftUI Shell
+// MARK: - Native Apple Inspector
 
-struct SettingsPopover: View {
+struct InspectorView: View {
     @ObservedObject var state: SpatialState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Settings")
-                .font(.headline)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Render Mode").font(.caption).foregroundStyle(.secondary)
-                Picker("", selection: $state.renderMode) {
+        Form {
+            Section("View") {
+                Picker("Mode", selection: $state.renderMode) {
                     Text("Splats").tag(SpatialRenderMode.splats)
                     Text("Point Cloud").tag(SpatialRenderMode.pointCloud)
                 }
                 .pickerStyle(.segmented)
-                .labelsHidden()
+
+                Picker("Framing", selection: $state.fitToWindow) {
+                    Text("Fit").tag(true)
+                    Text("Fill").tag(false)
+                }
+                .pickerStyle(.segmented)
             }
 
-            Divider()
+            Section {
+                Picker("Color", selection: $state.pointColorMode) {
+                    Text("True Color").tag(SpatialPointColorMode.trueColor)
+                    Text("Depth Map").tag(SpatialPointColorMode.depth)
+                }
+                .pickerStyle(.segmented)
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Point Cloud").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                sliderRow("Point Size", value: $state.pointSize, range: 1...8, format: "%.1f px")
+                sliderRow("Density", value: $state.pointDensity, range: 0.05...1.0, format: "%.0f%%", scale: 100)
+                sliderRow("Opacity Cutoff", value: $state.pointMinOpacity, range: 0...0.9, format: "%.2f")
 
-                HStack {
-                    Text("Color").font(.caption)
-                    Spacer()
-                    Picker("", selection: $state.pointColorMode) {
-                        Text("True Color").tag(SpatialPointColorMode.trueColor)
-                        Text("Depth").tag(SpatialPointColorMode.depth)
+                if state.renderMode == .splats {
+                    Button("Switch to Point Cloud") {
+                        state.renderMode = .pointCloud
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 155)
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-
-                labeledSlider("Point Size", value: $state.pointSize, range: 1...8, format: "%.1f px")
-                labeledSlider("Density", value: $state.pointDensity, range: 0.05...1.0, format: "%.0f%%", scale: 100)
-                labeledSlider("Opacity Cutoff", value: $state.pointMinOpacity, range: 0...0.9, format: "%.2f")
+            } header: {
+                Text("Point Cloud")
+            } footer: {
+                Text("Adjust point size, sampling density, opacity filtering, and depth coloring.")
             }
 
-            Divider()
+            Section("Camera & Motion") {
+                Toggle("Auto-Drift", isOn: $state.autoDrift)
+                sliderRow("Depth Strength", value: $state.depthStrength, range: 0...2.5, format: "%.1f×")
+                sliderRow("Drift Speed", value: $state.driftSpeed, range: 0.2...2.0, format: "%.1f×")
+                sliderRow("Zoom", value: $state.zoom, range: 0.75...2.8, format: "%.2f×")
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Camera").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                labeledSlider("Depth Strength", value: $state.depthStrength, range: 0...2.5, format: "%.1f×")
-                labeledSlider("Drift Speed", value: $state.driftSpeed, range: 0.2...2.0, format: "%.1f×")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Presets").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Button("Front") { state.applyCameraPreset(x: 0, y: 0, z: 0) }
+                        Button("Left") { state.applyCameraPreset(x: -0.75, y: 0, z: 0) }
+                        Button("Right") { state.applyCameraPreset(x: 0.75, y: 0, z: 0) }
+                        Button("High") { state.applyCameraPreset(x: 0, y: -0.55, z: 0.15) }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 2)
+            }
 
-                HStack {
-                    Toggle("Auto-Drift", isOn: $state.autoDrift)
+            Section("Actions") {
+                HStack(spacing: 8) {
+                    Button("Save Snapshot…") { state.saveSnapshot() }
+                        .disabled(state.scene == nil)
                     Spacer()
-                    Toggle("Fit", isOn: $state.fitToWindow)
+                    Button("Reset") {
+                        state.resetCamera()
+                        state.resetSettings()
+                    }
                 }
-                .font(.caption)
+                .controlSize(.small)
             }
 
-            Divider()
-
-            HStack {
-                Button("Reset Camera") { state.resetCamera() }
-                Spacer()
-                Button("Reset Settings") { state.resetSettings() }
+            Section("Scene Info") {
+                LabeledContent("Image", value: state.imageSizeText)
+                LabeledContent("Splats", value: state.splatCountText)
+                LabeledContent("Focal Length", value: state.focalLengthText)
+                LabeledContent("Generation", value: state.inferenceTimeText)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(state.modelsReady == true ? Color.green : (state.modelsReady == false ? Color.orange : Color.secondary))
+                        .frame(width: 7, height: 7)
+                    Text(state.modelsMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             }
-            .controlSize(.small)
+
+            Section("Shortcuts") {
+                LabeledContent("Mode", value: "P")
+                LabeledContent("Drift", value: "Space")
+                LabeledContent("Move", value: "Drag / WASD / Arrows")
+                LabeledContent("Vertical", value: "Q / E")
+                LabeledContent("Zoom", value: "Scroll / Pinch")
+                LabeledContent("Reset View", value: "R")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
-        .padding(16)
-        .frame(width: 280)
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(.regularMaterial)
     }
 
-    private func labeledSlider(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, format: String, scale: Float = 1) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+    private func sliderRow(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, format: String, scale: Float = 1) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(title).font(.caption)
+                Text(title)
                 Spacer()
                 Text(String(format: format, value.wrappedValue * scale))
-                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
+            .font(.callout)
             Slider(value: value, in: range)
         }
     }
 }
 
+// MARK: - Main Workspace View
+
 struct ContentView: View {
     @ObservedObject var state: SpatialState
     @State private var isDropTargeted = false
-    @State private var showSettings = false
 
     var body: some View {
         ZStack {
@@ -383,24 +540,8 @@ struct ContentView: View {
             if state.scene != nil {
                 SpatialMetalView(state: state)
                     .ignoresSafeArea()
-            }
-
-            if state.scene == nil && !state.isLoading && state.errorText == nil {
-                VStack(spacing: 14) {
-                    Image(systemName: "cube.transparent")
-                        .font(.system(size: 44, weight: .light))
-                        .foregroundStyle(.secondary)
-                    Text("Drop any photo here")
-                        .font(.title2.weight(.medium))
-                    Text("Uses macOS SpatialPhotosRelive in-place · no extra downloads")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Button("Open Photo…") { state.pickPhoto() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .keyboardShortcut("o", modifiers: .command)
-                }
-                .padding(32)
+            } else if !state.isLoading && state.errorText == nil {
+                emptyState
             }
 
             if state.isLoading {
@@ -410,41 +551,100 @@ struct ContentView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 16)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.08)))
             }
 
             if let errorText = state.errorText {
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.yellow)
                         .font(.title2)
+                    Text("Unable to Process Photo")
+                        .font(.headline)
                     Text(errorText)
                         .font(.callout)
+                        .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 460)
-                    Button("Open Another Photo…") { state.pickPhoto() }
-                        .buttonStyle(.bordered)
+                        .frame(maxWidth: 420)
+                    HStack(spacing: 10) {
+                        Button("Dismiss") { state.errorText = nil }
+                            .buttonStyle(.bordered)
+                        Button("Open Photo…") { state.pickPhoto() }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
-                .padding(22)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-            }
-
-            if state.scene != nil {
-                VStack {
-                    Spacer()
-                    controlBar
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
-                }
+                .padding(24)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.08)))
             }
 
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 18)
-                    .strokeBorder(.blue.opacity(0.85), lineWidth: 3)
-                    .padding(12)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 3)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(10)
                     .allowsHitTesting(false)
+            }
+        }
+        .navigationTitle(state.photoName.isEmpty ? "SpatialPicture" : state.photoName)
+        .navigationSubtitle(state.scene == nil ? "Local 3D viewer" : "\(state.imageSizeText) · \(state.splatCountText) splats")
+        .inspector(isPresented: $state.showInspector) {
+            InspectorView(state: state)
+                .inspectorColumnWidth(min: 255, ideal: 280, max: 340)
+        }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Render Mode", selection: $state.renderMode) {
+                    Text("Splats").tag(SpatialRenderMode.splats)
+                    Text("Point Cloud").tag(SpatialRenderMode.pointCloud)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 190)
+                .help("Switch between Full Splats and Point Cloud (P)")
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    state.pickPhoto()
+                } label: {
+                    Label("Open", systemImage: "photo.badge.plus")
+                }
+                .help("Open a photo (Cmd+O)")
+
+                Button {
+                    state.autoDrift.toggle()
+                } label: {
+                    Label(state.autoDrift ? "Pause Drift" : "Play Drift",
+                          systemImage: state.autoDrift ? "pause.circle" : "play.circle")
+                }
+                .disabled(state.scene == nil)
+                .help("Toggle gentle parallax drift (Space)")
+
+                Button {
+                    state.resetCamera()
+                } label: {
+                    Label("Reset View", systemImage: "arrow.counterclockwise")
+                }
+                .disabled(state.scene == nil)
+                .help("Reset camera position (R)")
+
+                Button {
+                    state.saveSnapshot()
+                } label: {
+                    Label("Save Snapshot", systemImage: "square.and.arrow.down")
+                }
+                .disabled(state.scene == nil)
+                .help("Save current view as PNG (Cmd+S)")
+
+                Button {
+                    state.showInspector.toggle()
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.right")
+                }
+                .help("Show or hide settings inspector (Opt+Cmd+I)")
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -458,51 +658,35 @@ struct ContentView: View {
         }
     }
 
-    private var controlBar: some View {
-        HStack(spacing: 12) {
-            Button("Open…") { state.pickPhoto() }
-                .keyboardShortcut("o", modifiers: .command)
-
-            Picker("", selection: $state.renderMode) {
-                Text("Splats").tag(SpatialRenderMode.splats)
-                Text("Points").tag(SpatialRenderMode.pointCloud)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 126)
-            .help("Toggle Splats / Point Cloud (P)")
-
-            Toggle("Drift", isOn: $state.autoDrift)
-                .toggleStyle(.button)
-                .help("Toggle gentle parallax motion (Space)")
-
-            Button("Reset") { state.resetCamera() }
-                .help("Reset view (R)")
-
-            Button {
-                showSettings.toggle()
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-            }
-            .help("Settings")
-            .popover(isPresented: $showSettings, arrowEdge: .top) {
-                SettingsPopover(state: state)
-            }
-
-            Spacer(minLength: 10)
-
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(state.photoName)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                Text(state.infoLine)
-                    .font(.caption2.monospacedDigit())
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "cube.transparent")
+                .font(.system(size: 52, weight: .thin))
+                .foregroundStyle(.secondary)
+            VStack(spacing: 6) {
+                Text("Open a Photo")
+                    .font(.title2.weight(.semibold))
+                Text("Drop any image here or press ⌘O to preview it in 3D as Gaussian splats or a point cloud.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
             }
+            HStack(spacing: 10) {
+                Button("Open Photo…") { state.pickPhoto() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                if !state.showInspector {
+                    Button("Show Settings") { state.showInspector = true }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                }
+            }
+            Text("Supports JPEG, PNG, HEIC, TIFF, and WebP · Runs locally using macOS SpatialPhotosRelive")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: Capsule())
+        .padding(40)
     }
 }
 
@@ -536,10 +720,12 @@ struct SpatialPictureApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("SpatialPicture") {
+        WindowGroup {
             ContentView(state: state)
-                .frame(minWidth: 760, minHeight: 500)
+                .frame(minWidth: 820, minHeight: 540)
+                .preferredColorScheme(.dark)
                 .onAppear {
+                    NSApp.activate(ignoringOtherApps: true)
                     let args = CommandLine.arguments
                     if args.count >= 2 && !args[1].hasPrefix("-") {
                         let url = URL(fileURLWithPath: args[1])
@@ -549,8 +735,41 @@ struct SpatialPictureApp: App {
                     }
                 }
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1120, height: 740)
+        .defaultSize(width: 1220, height: 780)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Open Photo…") { state.pickPhoto() }
+                    .keyboardShortcut("o", modifiers: .command)
+                Button("Save Snapshot…") { state.saveSnapshot() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(state.scene == nil)
+            }
+            CommandMenu("View Options") {
+                Button(state.renderMode == .splats ? "Switch to Point Cloud" : "Switch to Splats") {
+                    state.toggleRenderMode()
+                }
+                .keyboardShortcut("p", modifiers: [])
+
+                Button(state.autoDrift ? "Pause Drift" : "Play Drift") {
+                    state.autoDrift.toggle()
+                }
+                .keyboardShortcut(" ", modifiers: [])
+                .disabled(state.scene == nil)
+
+                Button("Reset Camera") {
+                    state.resetCamera()
+                }
+                .keyboardShortcut("r", modifiers: [])
+                .disabled(state.scene == nil)
+
+                Divider()
+
+                Button(state.showInspector ? "Hide Inspector" : "Show Inspector") {
+                    state.showInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+            }
+        }
     }
 
     private static func runSmokeTest(url: URL, outputURL: URL?, mode: SpatialRenderMode, colorMode: SpatialPointColorMode) {
@@ -560,9 +779,7 @@ struct SpatialPictureApp: App {
             exit(1)
         }
         do {
-            let loaded = try SpatialPipeline.generate(from: url, device: device) { msg in
-                print("[smoke] \(msg)")
-            }
+            let loaded = try SpatialPipeline.generate(from: url, device: device) { _ in }
             guard let cmd = queue.makeCommandBuffer() else {
                 throw NSError(domain: "Smoke", code: 1)
             }
@@ -605,7 +822,6 @@ struct SpatialPictureApp: App {
             }
             if let out = outputURL, let data = pngData {
                 try data.write(to: out)
-                print("[smoke] saved \(out.path) (\(data.count) bytes)")
             }
             print(String(
                 format: "OK: %@ (%dx%d), %lu splats, mode=%@, inference=%.2fs, frame=%dx%d",

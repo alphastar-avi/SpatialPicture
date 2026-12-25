@@ -1,6 +1,6 @@
 # SpatialPicture
 
-Minimal native macOS app that turns any local 2D photo into an interactive 3D Gaussian-splat preview using macOS's built-in `SpatialPhotosRelive` assets read-only and in memory. No extra model weights are downloaded and nothing is cached to disk.
+Minimal native macOS app that turns any local 2D photo into an interactive 3D Gaussian-splat or point-cloud preview using macOS's built-in `SpatialPhotosRelive` assets read-only and in memory. No extra model weights are downloaded and nothing is cached to disk.
 
 ## Requirements
 
@@ -40,17 +40,19 @@ Headless smoke test:
 
 ```sh
 ./build/SpatialPicture.app/Contents/MacOS/SpatialPicture --smoke-test /path/to/photo.jpg
+./build/SpatialPicture.app/Contents/MacOS/SpatialPicture --smoke-test /path/to/photo.jpg out.png --points
+./build/SpatialPicture.app/Contents/MacOS/SpatialPicture --smoke-test /path/to/photo.jpg out.png --depth-points
 ```
 
 ## Controls
 
-- `P` or Splats/Points toggle: switch between full Gaussian splats and point cloud
-- Settings button: point size, density, opacity cutoff, True Color / Depth palette, depth strength, drift speed, fit/fill
-- Drag: move camera X/Y
+- Toolbar `Splats` / `Point Cloud` picker or `P`: switch render mode
+- Right Inspector (`Opt+Cmd+I`): framing, point color (`True Color` / `Depth Map`), point size, density, opacity cutoff, depth strength, drift speed, zoom, camera presets, snapshot export, and scene info
+- Drag / `WASD` / Arrow keys (`Q`/`E` for vertical): move camera
 - Scroll / Pinch: zoom in/out
-- `W`/`A`/`S`/`D` or Arrow keys: move camera (`Q`/`E` for vertical)
 - `Space`: toggle auto-drift
 - `R`: reset camera
+- `Cmd+S`: save current view as PNG
 - `Cmd+O` or drag-and-drop: open another photo
 
 ## Notes
